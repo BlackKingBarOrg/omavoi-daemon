@@ -66,8 +66,21 @@ class Capture:
 class RingCapture:
     """Continuously records into a circular buffer; hands out slices on demand."""
 
+    # The [audio] keys read here and nowhere else: the device goes into
+    # pw-record's argv, the other four size the ring. A change to any of them
+    # needs a new capture, which is what the daemon compares on reload.
+    # min_seconds and warn_rms_dbfs are the pipeline's, rebuilt every reload.
+    SETTINGS = ("target", "rate", "preroll_seconds", "tail_seconds", "max_seconds")
+
+    @classmethod
+    def settings(cls, cfg: dict[str, Any]) -> dict[str, Any]:
+        """The slice of the config a capture built from it would read."""
+        audio = cfg["audio"]
+        return {key: audio.get(key, "") for key in cls.SETTINGS}
+
     def __init__(self, cfg: dict[str, Any]) -> None:
         audio = cfg["audio"]
+        self.built_from = self.settings(cfg)
         self.rate = int(audio["rate"])
         self.target = str(audio.get("target", ""))
         self.preroll = float(audio["preroll_seconds"])

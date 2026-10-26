@@ -76,6 +76,10 @@ def cmd_reload(args: argparse.Namespace) -> int:
         print(f"{YELLOW}the voice model did not switch, and the previous one is still in use: "
               f"{reply['speech_error']}{RESET}", file=sys.stderr)
         return 2
+    if reply.get("audio_error"):
+        print(f"{YELLOW}the microphone did not switch, and the previous one is still in use: "
+              f"{reply['audio_error']}{RESET}", file=sys.stderr)
+        return 2
     if reply.get("model_restart_required"):
         print(f"{YELLOW}model settings changed; restart the daemon{RESET}")
     return 0

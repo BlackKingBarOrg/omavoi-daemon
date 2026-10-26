@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from . import asr, config, modes, notify, paths
-from .audio import RingCapture
+from .audio import AudioUnavailable, RingCapture
 from .history import History
 from .hotkey import HotkeyListener, HotkeyUnavailable
 from .inject import Injector
@@ -82,6 +82,11 @@ class Daemon:
         self._speech_failed: dict[str, Any] | None = None
         self._speech_pending = False
         self._speech_lock = threading.Lock()
+        # The same for the ring capture, whose settings the capture itself
+        # remembers (RingCapture.built_from).
+        self._audio_failed: dict[str, Any] | None = None
+        self._audio_pending = False
+        self._audio_lock = threading.Lock()
 
     # -- state -------------------------------------------------------------
 
@@ -243,6 +248,65 @@ class Daemon:
             finally:
                 with self._lock:
                     self._set_state(IDLE)
+
+    def _apply_audio(self) -> str:
+        """Put the ring capture on the device, and the sizes, the config names.
+
+        RingCapture reads [audio] once, in its constructor: the device goes
+        into pw-record's argv and four more size the ring. A reload rebuilt
+        everything except this, so a microphone picked in the console was
+        written to disk, logged as reloaded and shown by `config show` -- and
+        the stream stayed on the old source until the daemon was restarted,
+        with every take dropped as empty. The shape _rebind_hotkey was written
+        for, one setting over.
+
+        The new capture is started before the old one is stopped, so a device
+        that gives no audio leaves dictation on the one before. Nothing goes
+        BUSY while it starts: the old stream is live the whole time, so there
+        is no reason to refuse the key for the five seconds a bad device takes
+        to fail. A change made mid-take waits for the take, because the mark
+        is a position in the old ring. Returns why it could not switch, or "".
+
+        PipeWire links a stream whose target does not exist to the default
+        source rather than refusing it, so the failure here is a PipeWire that
+        gives nothing at all; a misspelt device dictates from the default
+        source, and status reports the name the file gave.
+        """
+        with self._audio_lock:
+            want = RingCapture.settings(self.cfg)
+            if want == self.audio.built_from or want == self._audio_failed:
+                return ""
+            with self._lock:
+                if self._state != IDLE:
+                    self._audio_pending = True
+                    return ""
+                self._audio_pending = False
+            device = want["target"] or "the default source"
+            new = RingCapture(self.cfg)
+            try:
+                new.start()
+            except AudioUnavailable as exc:
+                new.stop()
+                self._audio_failed = want
+                log.error("could not move the capture to %s: %s", device, exc)
+                notify.send("Omavoi", f"{device} gave no audio, so dictation stays on "
+                                      f"the previous microphone: {exc}", urgency="normal")
+                return f"{device}: {exc}"
+            with self._lock:
+                swapped = self._state == IDLE
+                if swapped:
+                    old, self.audio = self.audio, new
+                    self._audio_failed = None
+                else:
+                    # A take began while the new stream was starting, and its
+                    # mark is a position in the old ring. After the take.
+                    self._audio_pending = True
+                    old = new
+            old.stop()
+            if swapped:
+                log.info("ring capture retargeted to %s (pre-roll %.2fs, tail %.2fs)",
+                         device, new.preroll, new.tail)
+            return ""
 
     def _rebind_hotkey(self) -> None:
         """Put the listener on the key the config now names.
@@ -417,6 +481,11 @@ class Daemon:
             "audio": {
                 "healthy": self.audio.healthy,
                 "level": round(self.audio.level(), 4),
+                # The device pw-record was given, not the one the file names.
+                # Same reason as hotkey.key: these differed silently after a
+                # reload, and everything that said otherwise read the file.
+                "target": self.audio.target,
+                "configured_target": str(self.cfg["audio"].get("target", "")),
                 "preroll": self.audio.preroll,
                 "tail": self.audio.tail,
             },
@@ -493,6 +562,9 @@ class Daemon:
             # And a voice model chosen mid-take, which waited for it.
             if self._speech_pending:
                 self._apply_speech()
+            # And a microphone, for the same reason.
+            if self._audio_pending:
+                self._apply_audio()
 
     # -- server ------------------------------------------------------------
 
@@ -557,6 +629,7 @@ class Daemon:
                                  registry=llms, on_stage=self._stage)
         self._release_idle_llms()
         speech_error = self._apply_speech()
+        audio_error = self._apply_audio()
         self._rebind_hotkey()
         # Subscribers were told the ui settings once, in the snapshot they got
         # when they connected. Without this a dwell change reaches the overlay
@@ -566,8 +639,11 @@ class Daemon:
         log.info("config reloaded")
         # The voice model is switched here now, so a restart is only ever
         # the answer when switching was tried and the new one would not load.
+        # A microphone that would not start is not a reason to restart: the
+        # previous one is still open and still in use.
         return {"ok": True, "reloaded": True, "model_restart_required": bool(speech_error),
-                "speech_error": speech_error, "vocabulary_schema": 2}
+                "speech_error": speech_error, "audio_error": audio_error,
+                "vocabulary_schema": 2}
 
     def _serve(self) -> None:
         assert self._server is not None

@@ -100,6 +100,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     mark = f"{GREEN}ok{RESET}" if au["healthy"] else f"{RED}unhealthy{RESET}"
     print(f"{BOLD}audio{RESET}     {mark}  level {au['level']:.3f}  "
           f"pre-roll {au['preroll']}s / tail {au['tail']}s")
+    # The device pw-record was given, which is not quite the one the stream
+    # is on: PipeWire links a stream whose target does not exist to the
+    # default source rather than refusing it. When it is not the one the file
+    # names, say so -- that is the case where `config show` lies.
+    target = au.get("target", "")
+    configured = au.get("configured_target", target)
+    line = f"          {DIM}target {target or 'the default source'}{RESET}"
+    if configured != target:
+        line += f"  {YELLOW}(config names {configured or 'the default source'}){RESET}"
+    print(line)
     return 0
 
 
