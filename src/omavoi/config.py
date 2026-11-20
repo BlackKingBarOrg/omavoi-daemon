@@ -440,6 +440,18 @@ DEFAULTS: dict[str, Any] = {
             "wechat", "weixin", "feishu", "lark", "qq", "dingtalk",
             "slack", "discord", "telegram", "element", "signal",
         ],
+        # Terminal emulators, where CTRL+V is not paste: the terminal hands
+        # the program a bare ^V and the program has to read the clipboard
+        # itself. Claude Code does; OpenCode's TUI came up empty. The
+        # terminal's own paste is CTRL+SHIFT+V, which arrives as a bracketed
+        # paste every TUI and shell accepts -- so a terminal gets that
+        # whatever paste_key says, and a mode's own paste_key still wins.
+        # Matched against the window class like chat_classes.
+        "terminal_classes": [
+            "alacritty", "foot", "kitty", "ghostty", "wezterm", "konsole",
+            "gnome-terminal", "ptyxis", "terminator", "tilix",
+            "xfce4-terminal",
+        ],
         # How the paste keystroke is delivered:
         #   shortcut  the compositor synthesises it (hyprctl send_shortcut)
         #   wtype     the virtual keyboard sends it — wrong keys on X11

@@ -112,6 +112,7 @@ class Injector:
         # -- a chat window wants SHIFT+RETURN, or the first line gets sent.
         self.default_newline_key: str = inject.get("newline_key", "RETURN")
         self.chat_classes = [c.lower() for c in inject.get("chat_classes", [])]
+        self.terminal_classes = [c.lower() for c in inject.get("terminal_classes", [])]
         self.paste_method: str = inject.get("paste_method", "") or ""
         self.xdotool_delay_ms = int(inject.get("xdotool_delay_ms", 12))
         # 150, not the 60 this used to say: XWayland mirrors the Wayland
@@ -208,7 +209,7 @@ class Injector:
             self._xdotool(text, profile, win)
             return "xtest-type"
         via = self._paste_via(win, profile)
-        self._clipboard(text, profile, via)
+        self._clipboard(text, profile, via, win)
         return via
 
     def _fallback_for(self, method: str, win: Window) -> str | None:
@@ -219,6 +220,16 @@ class Injector:
                 return "xdotool" if shutil.which("xdotool") else None
             return "clipboard"
         return "clipboard" if method == "wtype" else "wtype"
+
+    def _paste_key(self, profile: dict[str, Any], win: Window | None = None) -> str:
+        if profile.get("paste_key"):
+            return str(profile["paste_key"])
+        # In a terminal CTRL+V is a ^V for the program, not a paste, so the
+        # mode does not have to know the window is a terminal either.
+        cls = (win.cls if win is not None else "").lower()
+        if cls and any(c and c in cls for c in self.terminal_classes):
+            return "CTRL+SHIFT+V"
+        return self.default_paste_key
 
     def _newline_key(self, profile: dict[str, Any], win: Window | None = None) -> str:
         if profile.get("newline_key"):
@@ -322,7 +333,7 @@ class Injector:
                 raise
 
     def _clipboard(self, text: str, profile: dict[str, Any],
-                   paste_via: str = "shortcut") -> None:
+                   paste_via: str = "shortcut", win: Window | None = None) -> None:
         if shutil.which("wl-copy") is None:
             raise RuntimeError("wl-clipboard is not installed")
 
@@ -331,7 +342,7 @@ class Injector:
         # Give the compositor a moment to publish the new selection before
         # the paste keystroke asks for it.
         time.sleep(self.paste_settle_ms / 1000.0)
-        self._send_paste(str(profile.get("paste_key", self.default_paste_key)), paste_via)
+        self._send_paste(self._paste_key(profile, win), paste_via)
 
         if saved is not None:
             threading.Timer(self.restore_after, self._restore_clipboard, args=(saved,)).start()
