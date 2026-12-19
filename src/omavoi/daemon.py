@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from . import asr, config, modes, notify, paths
+from . import asr, config, gpu, modes, notify, paths
 from .audio import RingCapture
 from .history import History
 from .hotkey import HotkeyListener, HotkeyUnavailable
@@ -35,6 +35,16 @@ IDLE, RECORDING, BUSY = "idle", "recording", "transcribing"
 
 class AlreadyRunning(RuntimeError):
     pass
+
+
+def _speech_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """What the speech engine is built from: [speech], and the card it is on.
+
+    The card as well, because moving the voice model to another card is a
+    restart of its engine just as new weights are, and a reload comparing
+    [speech] alone would leave it where it was.
+    """
+    return copy.deepcopy(cfg["speech"]) | {"gpu_device": gpu.wanted(cfg)}
 
 
 class Daemon:
@@ -78,7 +88,7 @@ class Daemon:
         # The [speech] settings the running engine was built from, and the
         # ones that last failed to load, so a model that will not start is
         # tried once per change rather than on every reload after it.
-        self._speech_cfg = copy.deepcopy(cfg["speech"])
+        self._speech_cfg = _speech_settings(cfg)
         self._speech_failed: dict[str, Any] | None = None
         self._speech_pending = False
         self._speech_lock = threading.Lock()
@@ -191,7 +201,7 @@ class Daemon:
         for the take to end. Returns why it could not switch, or "".
         """
         with self._speech_lock:
-            want = copy.deepcopy(self.cfg["speech"])
+            want = _speech_settings(self.cfg)
             if want == self._speech_cfg or want == self._speech_failed:
                 return ""
             with self._lock:

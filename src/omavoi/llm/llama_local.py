@@ -54,6 +54,9 @@ class LlamaLocalBackend:
         self.binary = str(cfg.get("binary", "") or "")
         self.port = int(cfg.get("port", 0) or 0)
         self.gpu_layers = int(cfg.get("n_gpu_layers", 99))
+        # [gpu] device, which the registry hands every local entry: one card
+        # for all the engines, not a setting of each.
+        self.device = str(cfg.get("device", "") or "")
         self.ctx_size = int(cfg.get("ctx_size", 4096))
         self.threads = int(cfg.get("threads", 0) or 0)
         self.startup_timeout = float(cfg.get("startup_timeout", 180.0))
@@ -149,7 +152,7 @@ class LlamaLocalBackend:
         # game should be enough to make the next take work.
         spec = models.spec(self.model_key)
         weights_mb = spec.size_mb if spec else int(path.stat().st_size / (1024 * 1024))
-        check = gpu.fits(weights_mb, self.ctx_size, self.gpu_layers)
+        check = gpu.fits(weights_mb, self.ctx_size, self.gpu_layers, device=self.device)
         if not check["fits"]:
             return gpu.explain_shortfall(check, self.model_key)
 
@@ -165,6 +168,9 @@ class LlamaLocalBackend:
         ]
         if self.threads:
             argv += ["--threads", str(self.threads)]
+        card = gpu.placement(self.device) if self.gpu_layers > 0 else None
+        if card is not None:
+            argv += ["--device", card.ggml]
 
         log.info("starting llama-server: %s", " ".join(argv))
         self._proc = subprocess.Popen(

@@ -89,6 +89,13 @@ def _legal_values(key: str, cfg: dict[str, Any]) -> tuple[tuple[str, ...], str]:
         # said it as a warning and left the value in place, so the daemon went
         # on feeding whisper audio at the wrong rate.
         return ("16000",), "a rate whisper can use"
+    if key == "gpu.device":
+        # A card that is here, by the name llama.cpp lists it under. A name
+        # that matches nothing would be written, and every engine would then
+        # go on picking its own card with only the log saying so.
+        from .. import gpu
+
+        return ("", *(d.name for d in gpu.devices())), "a card `omavoi gpu list` names"
     return (), ""
 
 

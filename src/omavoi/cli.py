@@ -8,7 +8,7 @@ import sys
 
 from . import __version__, term
 from .commands._support import setup_logging
-from .commands.catalogue import cmd_llm, cmd_model, cmd_speech
+from .commands.catalogue import cmd_gpu, cmd_llm, cmd_model, cmd_speech
 from .commands.health import (
     cmd_doctor,
     cmd_history,
@@ -88,6 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="switch even to a backend that is not installed here")
     p.set_defaults(func=cmd_model)
+
+    p = sub.add_parser("gpu", help="the cards the local models can run on")
+    p.add_argument("action", choices=["list"])
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_gpu)
 
     p = sub.add_parser(
         "hotkey",

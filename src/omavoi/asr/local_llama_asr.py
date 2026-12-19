@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import numpy as np
 
-from .. import models, notify, secrets
+from .. import gpu, models, notify, secrets
 from ..childlog import ChildLog
 from .api_whisper import encode_wav
 from .base import NotReady, Transcript
@@ -145,9 +145,14 @@ class LlamaAsrBackend:
         self.binary = str(opts.get("binary", "") or "")
         self.port = int(opts.get("port", 0) or 0)
         self.gpu_layers = int(opts.get("n_gpu_layers", 99))
+        self.device = gpu.wanted(cfg)
         # Room for the longest take audio.max_seconds allows: the audio is a
         # few tokens a second of context before a word is written.
         self.ctx_size = int(opts.get("ctx_size", 8192))
+        # llama-server keeps a host-RAM prompt cache (--cache-ram, 8192 MiB by
+        # default). Every take is new audio, so it never hits -- it only grew
+        # the daemon to 8.5G over two days (2026-11-22). 0 turns it off.
+        self.cache_ram = int(opts.get("cache_ram", 0))
         self.startup_timeout = float(opts.get("startup_timeout", 120.0))
         self.min_timeout = float(opts.get("min_timeout", 20.0))
         self.default_language: str = speech.get("language", "") or ""
@@ -185,9 +190,13 @@ class LlamaAsrBackend:
         port = self.port or _free_port()
         argv = [binary, "--model", model, "--host", "127.0.0.1", "--port", str(port),
                 "--ctx-size", str(self.ctx_size), "--parallel", "1",
-                "--n-gpu-layers", str(self.gpu_layers), "--alias", self.model_key]
+                "--n-gpu-layers", str(self.gpu_layers), "--alias", self.model_key,
+                "--cache-ram", str(self.cache_ram)]
         for path in companions:
             argv += ["--mmproj", path]
+        card = gpu.placement(self.device) if self.gpu_layers > 0 else None
+        if card is not None:
+            argv += ["--device", card.ggml]
         log.info("starting llama-server for speech: %s", " ".join(argv))
         self._proc = subprocess.Popen(
             argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ)

@@ -71,16 +71,36 @@ def _is_remote(backend: str, base_url: str) -> bool:
     return host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
-def _vram_split(engines: dict[str, Any]) -> dict[str, Any]:
+def _cards(device: str, choosing: bool) -> dict[str, Any]:
+    """The card [gpu] names, the ones it could name, and any it cannot see.
+
+    `cards` is empty on a machine with one card: there is nothing to choose.
+    `unseen` are cards in the machine with no Vulkan driver -- present, and
+    absent from the choice, which without a word about why reads as a bug.
+    """
+    from .. import gpu
+
+    listed = gpu.devices() if choosing else []
+    return {
+        "device": device,
+        "found": any(d.name == device for d in listed),
+        "cards": [{"name": d.name, "total_mb": d.total_mb} for d in listed],
+        "unseen": gpu.unseen(listed) if choosing else [],
+    }
+
+
+def _vram_split(engines: dict[str, Any], device: str = "") -> dict[str, Any]:
     """VRAM, with the part our own two model families hold broken out.
 
     One bar for "13.4 of 16.3 GB used" does not say whether the speech model
     or the LLM is the thing filling it, which is the only actionable question
     when a chain stops fitting.
+
+    Of the card [gpu] names, when it names one: that is where they are.
     """
     from .. import gpu
 
-    info = gpu.vram()
+    info = gpu.vram(device=device)
     if not info:
         return info
     speech = engines.get("speech") or {}
@@ -97,7 +117,8 @@ def _vram_split(engines: dict[str, Any]) -> dict[str, Any]:
     out = dict(info)
     out["segments"] = [
         seg | {"label": labels.get(seg["kind"], "")}
-        for seg in gpu.segments(int(info.get("used_mb", 0)), speech_pid, llm_pids)
+        for seg in gpu.segments(int(info.get("used_mb", 0)), speech_pid, llm_pids,
+                                info.get("per_process", ""))
     ]
     return out
 
@@ -165,6 +186,15 @@ def cmd_model(args: argparse.Namespace) -> int:
         if args.json:
             from .. import gpu
 
+            # Which card the models are on, and which others they could be.
+            # Listing the cards starts llama-server, so it is asked for here
+            # and read at the end, overlapping everything between -- and only
+            # where there is a choice to show or one already made.
+            device = gpu.wanted(cfg)
+            choosing = bool(device) or gpu.several_cards()
+            if choosing:
+                gpu.prefetch()
+
             # The console renders these notes verbatim, so they are translated
             # here rather than there: the text lives beside the catalogue.
             # i18n is imported at module scope — importing it here as well
@@ -206,7 +236,7 @@ def cmd_model(args: argparse.Namespace) -> int:
                 # Asking only about LLMs meant a speech model that will not
                 # load reported fits:true — and the speech table had no
                 # warning to show because the data was never there.
-                fit = gpu.fits(spec.size_mb)
+                fit = gpu.fits(spec.size_mb, device=device)
                 rows.append({
                     "fits": fit.get("fits", True),
                     "needed_mb": fit.get("needed_mb", 0),
@@ -331,7 +361,8 @@ def cmd_model(args: argparse.Namespace) -> int:
                               "following_window": bool(cfg.get("switching", {}).get("by_window")),
                               "engines": engines or None,
                               "daemon": bool(live),
-                              "vram": _vram_split(engines)}, ensure_ascii=False, indent=2))
+                              "vram": _vram_split(engines, device),
+                              "gpu": _cards(device, choosing)}, ensure_ascii=False, indent=2))
             return 0
         text_lang = i18n.ui_lang(cfg)
         print(f"{BOLD}  {'model':<24}{'size':>7}  {'state':<10}notes{RESET}")
@@ -607,3 +638,38 @@ def _why_not_that_provider(key: str, value: str) -> str:
     return (f"{value} is not a known provider. "
             f"One of: {', '.join(sorted(PROVIDERS))} "
             f"— or leave it and set speech.api.base_url yourself")
+
+
+def cmd_gpu(args: argparse.Namespace) -> int:
+    """The cards the local models can run on, and which one they are on.
+
+    Names as llama.cpp lists them, which is the spelling `[gpu] device`
+    takes. With one card there is nothing to choose and this says so.
+    """
+    from .. import gpu
+
+    cfg = config.load()
+    device = gpu.wanted(cfg)
+    cards = _cards(device, True)
+    if args.json:
+        print(json.dumps(cards, ensure_ascii=False, indent=2))
+        return 0
+    if not cards["cards"]:
+        print(f"{YELLOW}no cards listed{RESET}: llama-server is not installed, "
+              f"or ggml found no GPU. On Arch/Omarchy: "
+              f"sudo pacman -S --needed llama-cpp ggml-vulkan")
+    for card in cards["cards"]:
+        mark = f"{GREEN}*{RESET}" if card["name"] == device else " "
+        print(f"{mark} {card['name']}  {DIM}{card['total_mb'] / 1024:.1f} GB{RESET}")
+    for card in cards["unseen"]:
+        print(f"{DIM}  {card['name']}: no Vulkan driver, so the models cannot run on "
+              f"it. sudo pacman -S {card['package']}{RESET}")
+    if not device:
+        print(f"{DIM}[gpu] device is empty: each engine picks its own card.{RESET}")
+    elif not cards["found"]:
+        print(f"{YELLOW}[gpu] device is {device!r}, which is not here; "
+              f"each engine picks its own card until it is.{RESET}")
+    if len(cards["cards"]) > 1 or device:
+        print(f"{DIM}choose with: omavoi config set gpu.device \"<name>\" "
+              f"(\"\" for each engine's own){RESET}")
+    return 0

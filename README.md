@@ -329,6 +329,7 @@ omavoi stats                  empty rate, RTF, input level
 
 omavoi mode list|show|new|rm|set|match|unmatch|step
 omavoi model list|pull|rm|use
+omavoi gpu list               the cards the local models can run on
 omavoi vocabulary list|save|remove|restore|preview|rollback
 omavoi dict add|rm|list       legacy heard -> meant interface
 omavoi names add|rm|dryrun|enable
@@ -369,6 +370,14 @@ and its model with it.
 
 An LLM step is separate and optional, configured per mode: a local llama.cpp
 server, the Claude API, or any OpenAI-compatible endpoint.
+
+With more than one graphics card, `[gpu] device` puts every local engine on
+one of them — the voice model and each local LLM step alike. It takes a name
+from `omavoi gpu list`, the way llama.cpp lists the card, because the Vulkan
+order is not fixed. Left empty, each engine picks its own: whisper.cpp takes
+the first card and llama.cpp splits a model across all of them. A card with no
+Vulkan driver is not listed; `omavoi gpu list` names it and the package that
+would add it (for an AMD card on Arch, `vulkan-radeon`).
 
 ## Interface language
 

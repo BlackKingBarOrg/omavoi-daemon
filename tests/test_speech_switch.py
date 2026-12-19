@@ -7,7 +7,6 @@ the engine, the pipeline that holds it, and the state it reports.
 from __future__ import annotations
 
 import argparse
-import copy
 import threading
 
 from omavoi import config
@@ -54,7 +53,7 @@ def _daemon(home, monkeypatch, model="ggml:qwen3-asr-1.7b"):
     d._ticker = None
     d._subs, d._subs_lock = [], threading.Lock()
     d._lock = threading.Lock()
-    d._speech_cfg = copy.deepcopy(cfg["speech"])
+    d._speech_cfg = daemon_mod._speech_settings(cfg)
     d._speech_failed = None
     d._speech_pending = False
     d._speech_lock = threading.Lock()

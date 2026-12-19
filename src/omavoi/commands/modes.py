@@ -67,7 +67,8 @@ def _live_model_keys() -> set[str]:
     return {k for k in live if k}
 
 
-def _reclaimable_mb(engines: dict[str, Any], wanted_keys: set[str]) -> int:
+def _reclaimable_mb(engines: dict[str, Any], wanted_keys: set[str],
+                    device: str = "") -> int:
     """VRAM held by local LLM servers the target mode does not name.
 
     Switching modes unloads those, so counting them as taken would refuse the
@@ -79,7 +80,8 @@ def _reclaimable_mb(engines: dict[str, Any], wanted_keys: set[str]) -> int:
             if e.get("live") and not e.get("remote") and e.get("pid")]
     if not live:
         return 0
-    by_pid = gpu.usage_by_pid()
+    by_pid = gpu.pid_mb({int(e["pid"]) for e in live},
+                        gpu.vram(device=device).get("per_process", ""))
     return sum(by_pid.get(int(e["pid"]), 0) for e in live
                if str(e.get("model", "")) not in wanted_keys)
 
@@ -92,8 +94,9 @@ def _mode_fit(cfg: dict[str, Any], mode: Any, engines: dict[str, Any] | None = N
         engines = ((ipc.ping() or {}).get("engines") or {})
     wants = _mode_wants(cfg, mode)
     keys = {w["key"] for w in wants}
+    device = gpu.wanted(cfg)
     return gpu.fits_chain(wants, _live_model_keys(),
-                          _reclaimable_mb(engines, keys))
+                          _reclaimable_mb(engines, keys, device), device=device)
 
 
 def cmd_mode(args: argparse.Namespace) -> int:
@@ -170,6 +173,7 @@ def cmd_mode(args: argparse.Namespace) -> int:
             # subprocesses for a list of six.
             live = _live_model_keys()
             engines = ((ipc.ping() or {}).get("engines") or {})
+            device = gpu.wanted(cfg)
             rows = []
             for name in modes_mod.names(cfg):
                 mode = modes_mod.resolve(cfg, None, forced=name)
@@ -182,7 +186,9 @@ def cmd_mode(args: argparse.Namespace) -> int:
                     speech_model = ApiWhisperBackend(cfg).model_name
                 wants = _mode_wants(cfg, mode)
                 fit = gpu.fits_chain(wants, live,
-                                     _reclaimable_mb(engines, {w["key"] for w in wants}))
+                                     _reclaimable_mb(engines, {w["key"] for w in wants},
+                                                     device),
+                                     device=device)
                 rows.append(mode.as_dict() | {
                     "language": language,
                     "input_languages": input_language.options(

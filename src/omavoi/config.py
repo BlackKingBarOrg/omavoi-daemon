@@ -115,6 +115,16 @@ DEFAULTS: dict[str, Any] = {
         # so it is gone rather than sitting in the file looking available.
         "force_mode": "",
     },
+    # Which card the local models run on, for a machine with more than one.
+    # Every local engine -- the voice model and each AI rewrite's -- is
+    # started there. Named as `omavoi gpu list` names it, the way llama.cpp
+    # lists it, never by number: the Vulkan order is not fixed, and installing
+    # a second card's driver can move the first. Empty leaves it to each
+    # engine, and with two cards that is not one card: whisper.cpp takes the
+    # first, llama.cpp splits a model across all of them.
+    "gpu": {
+        "device": "",
+    },
     "speech": {
         # Exactly one speech engine is active at a time.
         # local-llama-asr | local-whispercpp | api

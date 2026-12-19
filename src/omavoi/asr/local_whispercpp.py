@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     import numpy as np
 
 
-from .. import models, notify, secrets
+from .. import gpu, models, notify, secrets
 from ..childlog import ChildLog
 from ..models import GGML
 from .api_whisper import encode_wav
@@ -92,6 +92,7 @@ class WhisperCppBackend:
         self.port: int = int(opts.get("port", 0))
         self.threads: int = int(opts.get("threads", 0))
         self.use_gpu: bool = bool(opts.get("gpu", True))
+        self.device: str = gpu.wanted(cfg)
         # ggml picks its backend plugin from here; leave empty for the default.
         self.backend_path: str = opts.get("ggml_backend_path", "")
         self.startup_timeout: float = float(opts.get("startup_timeout", 120.0))
@@ -134,6 +135,13 @@ class WhisperCppBackend:
             argv += ["--threads", str(self.threads)]
         if not self.use_gpu:
             argv.append("--no-gpu")
+        else:
+            # By its place among the cards, which is how whisper-server takes
+            # one; resolved now, because the place can change and the name
+            # cannot.
+            card = gpu.placement(self.device)
+            if card is not None:
+                argv += ["--device", str(card.index)]
 
         env = dict(os.environ)
         if self.backend_path:
