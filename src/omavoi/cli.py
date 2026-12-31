@@ -138,12 +138,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json-input", action="store_true")
     p.set_defaults(func=cmd_vocabulary)
 
+    from .commands.vocabulary import cmd_word
+
+    p = sub.add_parser("word", help="add or remove a dictionary word: omavoi word add Hyprland hyperland")
+    p.add_argument("action", choices=["add", "rm", "list"])
+    p.add_argument("words", nargs="*", help="add: the word, then spellings it is misheard as; rm: the words")
+    p.add_argument("--mode", action="append", default=[], metavar="MODE",
+                   help="only in this mode (repeatable); default every mode")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_word)
+
     p = sub.add_parser("dict", help="term dictionary: pin words the model keeps mishearing")
     p.add_argument("action", choices=["list", "add", "rm"])
     p.add_argument("heard", nargs="?", default="", help="what the model produced")
     p.add_argument("meant", nargs="?", default="", help="what you actually said")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_dict)
+
+    from .mcp_server import cmd_mcp
+
+    p = sub.add_parser("mcp", help="serve My dictionary to an agent over MCP (stdio)")
+    p.set_defaults(func=cmd_mcp)
 
     p = sub.add_parser("reload", help="make the daemon re-read the config")
     p.set_defaults(func=cmd_reload)

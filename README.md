@@ -190,6 +190,23 @@ The first edit backs up and migrates ordinary old dictionaries; ambiguous
 chains or conflicting scopes stay on the legacy editor until resolved.
 Restart the speech service after upgrading the package, before editing words.
 
+**Quick add.** `omavoi word add Hyprland hyperland "high pr land"` adds the
+word (the first argument) and the spellings it is misheard as; saying it again
+adds to those spellings. A bare `omavoi word add Ghostty` is a hot word: the
+speech model is given it, and its capitalization is corrected. `--mode code`
+limits it to one mode, `omavoi word rm Ghostty` removes it, and the running
+daemon reloads without a restart.
+
+**For an agent.** `omavoi mcp` serves My dictionary over MCP on stdio, so an
+agent can add, change, remove and preview words itself. Register it with
+`claude mcp add omavoi -- omavoi mcp` (or the same command in any MCP client).
+Tools: `dictionary_list`, `dictionary_save` (adds, or changes a word found by
+spelling or id), `dictionary_remove` (returns the entry whole),
+`dictionary_restore`, and `dictionary_preview` (what a sentence would become,
+saving nothing). Each edit is the console's own transaction: validated against
+the whole dictionary, refused if the file changed meanwhile, backed up on
+first migration, and the running daemon reloads it.
+
 To roll back a migration, pass the current `etag` and the migration backup's
 filename as JSON to `omavoi vocabulary rollback --json-input`. The rollback
 also backs up the new configuration. Remote install pins are updated by the
@@ -330,6 +347,8 @@ omavoi stats                  empty rate, RTF, input level
 omavoi mode list|show|new|rm|set|match|unmatch|step
 omavoi model list|pull|rm|use
 omavoi gpu list               the cards the local models can run on
+omavoi word add|rm|list       add a dictionary word in one line
+omavoi mcp                    My dictionary for an agent, over MCP (stdio)
 omavoi vocabulary list|save|remove|restore|preview|rollback
 omavoi dict add|rm|list       legacy heard -> meant interface
 omavoi names add|rm|dryrun|enable

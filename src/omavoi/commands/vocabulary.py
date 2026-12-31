@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 
 from .. import config, ipc, modes, paths
 from .. import vocabulary as vocab
+from ..term import DIM, GREEN, RED, RESET
 
 
 def etag(cfg: dict) -> str:
@@ -109,6 +110,55 @@ def mutate(action: str, body: dict) -> dict:
     except (OSError, ValueError):
         result["activation"] = "pending"
     return result
+
+
+def current() -> dict:
+    """The dictionary as it is now, refusing one that needs migrating by hand."""
+    snap = snapshot(config.load())
+    if snap["migration_issues"]:
+        raise vocab.InvalidWord("migration_required", "; ".join(snap["migration_issues"]))
+    return snap
+
+
+def find(snap: dict, key: str) -> dict | None:
+    """An entry by id, or by its word: whoever is typing knows the word, not the id."""
+    for e in snap["entries"]:
+        if e["id"] == key:
+            return e
+    return next((e for e in snap["entries"] if vocab.folded(e["text"]) == vocab.folded(key)), None)
+
+
+_FIELDS = ("aliases", "enabled", "modes", "recognition_hint", "normalize_case", "phonetic")
+
+
+def save_word(text: str, *, id: str = "", append_aliases: bool = False, **fields) -> tuple[dict, bool]:
+    """Add a word, or change it when it is already there. Returns (result, created).
+
+    Only the fields given are touched. `append_aliases` adds to the aliases the
+    word has instead of replacing them: sending the whole list back each time
+    would drop the ones the caller did not know about.
+    """
+    if not isinstance(text, str):
+        raise vocab.InvalidWord("invalid_text")
+    snap = current()
+    existing = find(snap, id or text)
+    entry = {"text": text, **{k: v for k, v in fields.items() if k in _FIELDS and v is not None}}
+    if existing:
+        entry["id"] = existing["id"]
+        if append_aliases and "aliases" in entry:
+            entry["aliases"] = [*existing["aliases"], *entry["aliases"]]
+    result = mutate("save", {"etag": snap["etag"], "entry": entry})
+    result["saved"] = find(result, id or text) or {}
+    return result, existing is None
+
+
+def remove_word(key: str) -> dict:
+    """Remove a word by id or spelling; the result carries the whole entry back."""
+    snap = current()
+    target = find(snap, key)
+    if target is None:
+        raise vocab.InvalidWord("not_found", key)
+    return mutate("remove", {"etag": snap["etag"], "id": target["id"]})
 
 
 def preview(cfg: dict, body: dict) -> dict:
@@ -261,3 +311,43 @@ def legacy_command(args, kind: str, cfg: dict) -> int:
         config.write(cfg)
     print("Saved. Run omavoi reload to apply.")
     return 0
+
+
+def cmd_word(args) -> int:
+    """`omavoi word add|rm|list`: the quick way to teach it a word."""
+    try:
+        if args.action == "list":
+            snap = current()
+            if args.json:
+                print(json.dumps({"words": [{k: e[k] for k in ("text", "aliases", "modes", "enabled")}
+                                            for e in sorted(snap["entries"], key=lambda e: vocab.folded(e["text"]))]},
+                                 ensure_ascii=False, indent=2))
+                return 0
+            for e in sorted(snap["entries"], key=lambda e: vocab.folded(e["text"])):
+                extra = ", ".join([*(f"{a} -> {e['text']}" for a in e["aliases"]),
+                                   *([f"modes: {', '.join(e['modes'])}"] if e["modes"] else []),
+                                   *([] if e["enabled"] else ["off"])])
+                print(f"  {e['text']}" + (f"   {DIM}{extra}{RESET}" if extra else ""))
+            print(f"\n{DIM}{len(snap['entries'])} words{RESET}")
+            return 0
+        if not args.words:
+            raise vocab.InvalidWord("invalid_text", "usage: omavoi word " + args.action + " <word>"
+                                    + (" [heard ...]" if args.action == "add" else ""))
+        if args.action == "rm":
+            for key in args.words:
+                result = remove_word(key)
+                print(f"{GREEN}removed{RESET} {result['removed']['text']}")
+            return 0
+        text, *aliases = args.words
+        result, created = save_word(text, aliases=aliases or None, append_aliases=True,
+                                    modes=args.mode or None)
+        saved = result["saved"]
+        shown = ", ".join(saved.get("aliases", []))
+        print(f"{GREEN}{'added' if created else 'updated'}{RESET} {saved.get('text', text)}"
+              + (f"  {DIM}heard as: {shown}{RESET}" if shown else ""))
+        if result["activation"] != "active":
+            print(f"{DIM}daemon not running or not reloaded: applies at its next start{RESET}")
+        return 0
+    except vocab.InvalidWord as exc:
+        print(f"{RED}{exc}{RESET}", file=sys.stderr)
+        return 1
