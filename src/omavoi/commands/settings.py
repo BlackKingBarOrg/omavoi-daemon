@@ -50,6 +50,10 @@ def _legal_values(key: str, cfg: dict[str, Any]) -> tuple[tuple[str, ...], str]:
         return ("push_to_talk", "toggle"), "a hotkey behaviour"
     if key == "inject.method" or at("modes", "*", "inject"):
         return ("auto", "clipboard", "wtype", "xdotool"), "an injection route"
+    if at("modes", "*", "script"):
+        from ..input_language import SCRIPTS
+
+        return ("", *SCRIPTS), "a Chinese script"
     if at("modes", "*", "rules", "punctuation"):
         return ("keep", "strip"), "a punctuation policy"
     if key == "ui.hud_dwell":
@@ -85,6 +89,13 @@ def _legal_values(key: str, cfg: dict[str, Any]) -> tuple[tuple[str, ...], str]:
         # said it as a warning and left the value in place, so the daemon went
         # on feeding whisper audio at the wrong rate.
         return ("16000",), "a rate whisper can use"
+    if key == "gpu.device":
+        # A card that is here, by the name llama.cpp lists it under. A name
+        # that matches nothing would be written, and every engine would then
+        # go on picking its own card with only the log saying so.
+        from .. import gpu
+
+        return ("", *(d.name for d in gpu.devices())), "a card `omavoi gpu list` names"
     return (), ""
 
 
@@ -128,7 +139,7 @@ def _why_not_that_speech_model(key: str, value: str) -> str:
     hands to a shell.
 
     Not in _legal_values because membership and the message want different
-    lists. `omavoi model rm large-v3` and `mode set … speech_model large-v3`
+    lists. `omavoi model rm large-v3` and `model use large-v3`
     both accept the bare name — models.spec resolves one as ggml — so this
     accepts it too rather than being the one command that does not. The
     message lists only the catalogue's own spelling, which is what someone
@@ -174,16 +185,21 @@ def _why_not_that_language(key: str, value: str) -> str:
     was written happily — then the endpoint either 400s or quietly ignores it,
     on a take, minutes later, with nothing pointing back here.
 
-    A shape check and not a list: the 99 codes whisper knows are whisper's,
-    not ours, and hardcoding them here would be a copy that goes stale. The
-    shape catches every realistic mistake — a language name, a locale, a
-    region suffix — and lets through only invented two-letter codes, which the
-    engine itself will then name.
+    Modes use the same catalogue as the language picker. zh-Hans and zh-Hant
+    are still accepted there, as the languages they used to be; the next load
+    writes them out as Chinese plus a script. The legacy global backend
+    setting still accepts ISO-shaped codes for custom remote providers.
     """
     if key != "speech.language" and not (
         key.startswith("modes.") and key.endswith(".language")
     ):
         return ""
+    if key.startswith("modes."):
+        from ..input_language import valid
+
+        if valid(value):
+            return ""
+        return f"{value!r} is not a supported input language; use a Whisper code or auto"
     if value in ("", "auto") or (2 <= len(value) <= 3 and value.isalpha() and value.islower()):
         return ""
     return (

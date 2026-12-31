@@ -59,6 +59,7 @@ class InjectResult:
     # record, "route=clipboard ok=True" says nothing about which of the two
     # halves failed.
     paste_via: str = ""
+    # Requested characters, not a receipt from the focused application.
     chars: int = 0
 
     def as_dict(self) -> dict[str, Any]:
@@ -73,9 +74,10 @@ class InjectResult:
 class PartiallyTyped(RuntimeError):
     """Typing failed part-way: `remaining` is the text not yet delivered.
 
-    Typing goes line by line now, with a key between lines, so a failure can
-    land after the first line is already in the window. Retrying with the
-    whole text would type that line twice; the retry gets the remainder.
+    Typing can fail after completed lines or wtype batches. Retrying with
+    the whole text would repeat those batches; the retry gets the remainder.
+    A subprocess exit does not acknowledge receipt by the target app, and
+    delivery within the failing batch is unknown.
     """
 
     def __init__(self, remaining: str, cause: Exception) -> None:
@@ -90,6 +92,14 @@ _KEYSYMS = {"RETURN": "Return", "ENTER": "Return", "KP_ENTER": "KP_Enter",
             "SPACE": "space", "TAB": "Tab", "ESCAPE": "Escape", "ESC": "Escape",
             "BACKSPACE": "BackSpace", "DELETE": "Delete"}
 
+# wtype's stdin reader uploads a new keymap every 100 Unicode characters.
+# Hyprland 0.56.2's input-method grab caches by keyboard identity, so with
+# Fcitx in the path, characters added after the first map can disappear.
+# Give each batch its own virtual keyboard with a complete map before typing.
+# 64 stays below that boundary and avoids
+# allocating high keycodes such as KEY_SYSRQ (99) for diverse CJK text.
+_WTYPE_BATCH_CHARS = 64
+
 class Injector:
     def __init__(self, cfg: dict[str, Any]) -> None:
         inject = cfg["inject"]
@@ -102,6 +112,7 @@ class Injector:
         # -- a chat window wants SHIFT+RETURN, or the first line gets sent.
         self.default_newline_key: str = inject.get("newline_key", "RETURN")
         self.chat_classes = [c.lower() for c in inject.get("chat_classes", [])]
+        self.terminal_classes = [c.lower() for c in inject.get("terminal_classes", [])]
         self.paste_method: str = inject.get("paste_method", "") or ""
         self.xdotool_delay_ms = int(inject.get("xdotool_delay_ms", 12))
         # 150, not the 60 this used to say: XWayland mirrors the Wayland
@@ -198,7 +209,7 @@ class Injector:
             self._xdotool(text, profile, win)
             return "xtest-type"
         via = self._paste_via(win, profile)
-        self._clipboard(text, profile, via)
+        self._clipboard(text, profile, via, win)
         return via
 
     def _fallback_for(self, method: str, win: Window) -> str | None:
@@ -209,6 +220,16 @@ class Injector:
                 return "xdotool" if shutil.which("xdotool") else None
             return "clipboard"
         return "clipboard" if method == "wtype" else "wtype"
+
+    def _paste_key(self, profile: dict[str, Any], win: Window | None = None) -> str:
+        if profile.get("paste_key"):
+            return str(profile["paste_key"])
+        # In a terminal CTRL+V is a ^V for the program, not a paste, so the
+        # mode does not have to know the window is a terminal either.
+        cls = (win.cls if win is not None else "").lower()
+        if cls and any(c and c in cls for c in self.terminal_classes):
+            return "CTRL+SHIFT+V"
+        return self.default_paste_key
 
     def _newline_key(self, profile: dict[str, Any], win: Window | None = None) -> str:
         if profile.get("newline_key"):
@@ -249,7 +270,12 @@ class Injector:
                 # What is still owed: this line too if its typing failed,
                 # otherwise the lines after it. A retry types that and only
                 # that. Nothing delivered yet is an ordinary failure.
-                owed = lines[i:] if not typed else lines[i + 1:]
+                if isinstance(exc, PartiallyTyped):
+                    # A wtype batch already completed within this line.
+                    # Keep its remainder AND all following lines.
+                    owed = [exc.remaining, *lines[i + 1:]]
+                else:
+                    owed = lines[i:] if not typed else lines[i + 1:]
                 still = "\n".join(owed)
                 if still == text:
                     raise
@@ -290,12 +316,24 @@ class Injector:
         if self.wtype_delay_ms:
             argv += ["-d", str(self.wtype_delay_ms)]
         argv.append("-")
-        proc = subprocess.run(argv, input=text.encode(), capture_output=True, timeout=30, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip() or "wtype exited non-zero")
+        for offset in range(0, len(text), _WTYPE_BATCH_CHARS):
+            batch = text[offset:offset + _WTYPE_BATCH_CHARS]
+            try:
+                # Bound characters, not UTF-8 bytes: a code point must never
+                # be split across processes. Keep the configured per-key
+                # delay usable even when a batch takes longer than 30 s.
+                timeout = max(30.0, len(batch) * max(0, self.wtype_delay_ms) / 1000 + 5.0)
+                proc = subprocess.run(argv, input=batch.encode(), capture_output=True,
+                                      timeout=timeout, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip() or "wtype exited non-zero")
+            except Exception as exc:
+                if offset:
+                    raise PartiallyTyped(text[offset:], exc) from exc
+                raise
 
     def _clipboard(self, text: str, profile: dict[str, Any],
-                   paste_via: str = "shortcut") -> None:
+                   paste_via: str = "shortcut", win: Window | None = None) -> None:
         if shutil.which("wl-copy") is None:
             raise RuntimeError("wl-clipboard is not installed")
 
@@ -304,7 +342,7 @@ class Injector:
         # Give the compositor a moment to publish the new selection before
         # the paste keystroke asks for it.
         time.sleep(self.paste_settle_ms / 1000.0)
-        self._send_paste(str(profile.get("paste_key", self.default_paste_key)), paste_via)
+        self._send_paste(self._paste_key(profile, win), paste_via)
 
         if saved is not None:
             threading.Timer(self.restore_after, self._restore_clipboard, args=(saved,)).start()

@@ -33,9 +33,13 @@ ON_MACHINE: frozenset[str] = frozenset({
 })
 
 
+# The spellings that mean a llama-server omavoi starts and owns.
+_LOCAL = ("llama-local", "llama.cpp", "llamacpp")
+
+
 def _build_one(name: str, cfg: dict[str, Any]) -> LlmBackend:
     backend = str(cfg.get("backend", "openai")).strip().lower()
-    if backend in ("llama-local", "llama.cpp", "llamacpp"):
+    if backend in _LOCAL:
         from .llama_local import LlamaLocalBackend
 
         return LlamaLocalBackend(name, cfg)
@@ -58,11 +62,29 @@ def _build_one(name: str, cfg: dict[str, Any]) -> LlmBackend:
     raise ValueError(f"unknown llm.{name}.backend: {backend!r} (one of: {', '.join(BACKENDS)})")
 
 
+def _definitions(cfg: dict[str, Any]) -> dict[str, Any]:
+    """The [llm.*] entries, each local one carrying the card [gpu] names.
+
+    The card is one setting for every engine rather than one per entry. But a
+    server started on one card has to be restarted to move to another, and
+    update() restarts exactly the entries whose definition changed -- so the
+    card goes into the definition, and choosing another is such a change.
+    """
+    from .. import gpu
+
+    device = gpu.wanted(cfg)
+    defs: dict[str, Any] = {}
+    for name, entry in dict(cfg.get("llm", {})).items():
+        backend = str((entry or {}).get("backend", "")).strip().lower()
+        defs[name] = (dict(entry) | {"device": device}) if backend in _LOCAL else entry
+    return defs
+
+
 class Registry:
     """Lazily builds the LLM clients a mode's chain actually names."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
-        self._defs: dict[str, Any] = dict(cfg.get("llm", {}))
+        self._defs: dict[str, Any] = _definitions(cfg)
         self._built: dict[str, LlmBackend] = {}
         self._why: dict[str, str] = {}
 
@@ -101,7 +123,7 @@ class Registry:
         memory, the new registry reported it cold, and the next take started a
         second one. Only entries whose own definition changed are dropped.
         """
-        defs = dict(cfg.get("llm", {}))
+        defs = _definitions(cfg)
         for key, built in list(self._built.items()):
             name = self._entry_of(key)
             if name in defs and defs[name] == self._defs.get(name):

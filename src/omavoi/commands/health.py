@@ -10,6 +10,7 @@ import argparse
 import json
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 from .. import __version__, config, ipc, models, paths
@@ -38,10 +39,14 @@ def _print_entry(entry: dict[str, Any], verbose: bool) -> None:
               f"decode {asr_info.get('decode_seconds', 0):.2f}s  RTF {asr_info.get('rtf', 0):.3f}  "
               f"lang {asr_info.get('language', '?')}")
         for seg in asr_info.get("segments", []):
-            flag = RED if seg.get("avg_logprob", 0) < -1.0 else DIM
+            logprob = seg.get("avg_logprob")
+            no_speech = seg.get("no_speech_prob")
+            flag = RED if logprob is not None and logprob < -1.0 else DIM
+            logprob_text = f"{logprob:6.2f}" if logprob is not None else "   n/a"
+            no_speech_text = f"{no_speech:.3f}" if no_speech is not None else "n/a"
             print(f"            {flag}[{seg.get('start', 0):5.2f}-{seg.get('end', 0):5.2f}] "
-                  f"logprob={seg.get('avg_logprob', 0):6.2f} "
-                  f"no_speech={seg.get('no_speech_prob', 0):.3f}{RESET} {seg.get('text', '')}")
+                  f"logprob={logprob_text} "
+                  f"no_speech={no_speech_text}{RESET} {seg.get('text', '')}")
     raw = entry.get("raw_text") or ""
     if raw and raw != text:
         print(f"          {DIM}raw{RESET}     {raw}")
@@ -98,10 +103,60 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _takes(n: int) -> str:
+    return f"{n} take" if n == 1 else f"{n} takes"
+
+
+def _history_rm(hist: Any, args: argparse.Namespace) -> int:
+    ids = [str(i) for i in (getattr(args, "ids", None) or [])]
+    if not ids:
+        print(f"{RED}usage: omavoi history rm <id> [<id> ...]{RESET}", file=sys.stderr)
+        print(f"{DIM}the id of each take is in `omavoi history --json`{RESET}", file=sys.stderr)
+        return 1
+
+    report = hist.remove(ids)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if report["removed"]:
+            n = report["audio"]
+            audio = f", and {n} recording{'' if n == 1 else 's'}" if n else ""
+            print(f"{GREEN}removed{RESET} {_takes(report['removed'])}{audio}")
+        for missing in report["missing"]:
+            # stderr, not stdout: this is why the exit code is non-zero, and
+            # the console shows what a refused command said on its stderr.
+            print(f"no take with id {missing}", file=sys.stderr)
+    # Nothing removed is a failure, as it is for `dict rm`: the caller asked
+    # for something that was not there.
+    return 0 if report["removed"] else 1
+
+
+def _history_clear(hist: Any, args: argparse.Namespace) -> int:
+    """Every take and every recording. There is no undo, and none is offered:
+    the console asks before calling this, and a typed command is its own
+    intent."""
+    report = hist.clear()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif report["removed"] or report["audio"]:
+        print(f"{GREEN}cleared{RESET} {_takes(report['removed'])} "
+              f"and {report['audio']} recordings")
+    else:
+        print(f"{DIM}no takes recorded yet{RESET}")
+    return 0
+
+
 def cmd_history(args: argparse.Namespace) -> int:
     from ..history import History
 
-    entries = History(config.load()).entries(args.number)
+    hist = History(config.load())
+    action = getattr(args, "action", "list") or "list"
+    if action == "rm":
+        return _history_rm(hist, args)
+    if action == "clear":
+        return _history_clear(hist, args)
+
+    entries = hist.entries(args.number)
     if args.json:
         print(json.dumps(entries, ensure_ascii=False, indent=2))
         return 0
@@ -282,7 +337,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"\n{BOLD}asr{RESET}")
     from .. import asr as asr_mod
 
-    backend_name = asr_mod.canonical(cfg["speech"]["backend"])
+    backend_name = asr_mod.engine_for(cfg)
     check("backend", backend_name is not None, str(backend_name or cfg["speech"]["backend"]))
 
     if backend_name == "api":
@@ -306,6 +361,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         key = cfg["speech"]["model"]
         if not key.startswith("ggml:"):
             key = f"ggml:{key}"
+        check(f"model {key}", models.is_downloaded(key),
+              str(models.local_path(key) or f"{YELLOW}omavoi model pull {key}{RESET}"))
+    elif backend_name == "local-llama-asr":
+        from ..llm.llama_local import find_server as find_llama
+
+        server = find_llama()
+        check("llama.cpp server", bool(server),
+              server or f"{RED}not found — pacman -S llama-cpp{RESET}")
+        key = cfg["speech"]["model"]
         check(f"model {key}", models.is_downloaded(key),
               str(models.local_path(key) or f"{YELLOW}omavoi model pull {key}{RESET}"))
     elif backend_name == "api":

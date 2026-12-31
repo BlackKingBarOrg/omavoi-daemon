@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from . import asr, modes, notify, post
+from . import asr, input_language, modes, notify, post, vocabulary
 from . import names as names_mod
 from .audio import Capture
 from .history import History
@@ -192,18 +192,21 @@ class Pipeline:
 
         # Names are seeded into the decoder prompt: getting the model to
         # produce a name is cheaper and cleaner than fixing it afterwards.
-        index = names_mod.NameIndex(cfg, mode.name)
-        seed = index.seed_text() if mode.rules.get("names", True) else ""
+        unified = vocabulary.modern(cfg)
+        index = (vocabulary.Index(cfg, mode.name, mode.rules) if unified
+                 else names_mod.NameIndex(cfg, mode.name))
+        seed = index.seed_text() if mode.rules.get("vocabulary", mode.rules.get("names", True)) else ""
         # The speech pass. Usually a quarter of a second; minutes if the
         # server has to load 3 GB of weights first.
         self._stage("decoding")
         prompt = "\n".join(p for p in (mode.prompt, seed) if p)
+        language = input_language.recognition_language(mode.language or cfg["speech"].get("language", ""))
 
         try:
             transcript = self.backend.transcribe(
                 capture.samples,
                 capture.rate,
-                language=mode.language or None,
+                language=language,
                 prompt=prompt or None,
             )
         except Exception as exc:
@@ -218,24 +221,44 @@ class Pipeline:
         result = post.run(
             transcript.text,
             cfg,
-            post.Context(win.cls, win.title, mode.rules),
-            max_no_speech=transcript.max_no_speech,
+            post.Context(win.cls, win.title, mode.rules, mode.name),
+            segments=transcript.segments,
             quiet=quiet,
         )
         entry["post"] = result.as_dict()
 
-        # Whatever seeding did not catch, sound matching recovers here.
-        if result.text and mode.rules.get("names", True):
+        if unified:
+            if result.word_changes:
+                entry["names"] = [{"name": h["after"], "found": h["before"],
+                                   "reason": h["reason"], "id": h["id"]} for h in result.word_changes]
+        elif result.text and mode.rules.get("vocabulary", mode.rules.get("names", True)):
             fixed, hits = index.apply(result.text)
             if hits:
                 entry["names"] = [
-                    {"name": h.name, "found": h.found, "score": round(h.score, 3)}
-                    for h in hits
+                    {"name": h.name, "found": h.found, "score": round(h.score, 3)} for h in hits
                 ]
                 entry["post"]["changes"].append(
-                    "names: " + ", ".join(f"{h.found}->{h.name}" for h in hits)
-                )
+                    "names: " + ", ".join(h.found + "->" + h.name for h in hits))
                 result.text = fixed
+        # Normalize the transcript before an optional LLM translates it.
+        # Retain the original ASR text and its confidence segments, and keep
+        # the user's dictionary spellings ahead of script preferences. On
+        # auto as well as on Chinese: the script is a preference about the
+        # characters, not about which language was listened for.
+        if (result.text and not result.rejected
+                and input_language.applies(mode.script, language, transcript.language)):
+            protected = ()
+            if mode.rules.get("vocabulary", mode.rules.get("names", True)):
+                protected = tuple(e["text"] if unified else e.name for e in index.entries)
+            try:
+                converted = input_language.convert(result.text, mode.script, protected)
+                if converted != result.text:
+                    entry["post"]["changes"].append(f"Chinese script: {mode.script}")
+                    result.text = converted
+                    entry["post"]["changed"] = result.changed
+            except Exception as exc:
+                log.exception("Chinese script conversion failed; keeping transcript")
+                warnings.append(f"Chinese script conversion failed; kept original text: {exc}")
         entry["rules_text"] = result.text
         if result.rejected:
             entry["text"] = ""
@@ -245,8 +268,8 @@ class Pipeline:
         final = self._run_steps(result.text, mode, entry) if mode.steps else result.text
 
         # Fold newlines last, whoever produced them, unless the mode says
-        # keep. The rule that turns a segment break into punctuation runs
-        # before the LLM, so an LLM asked for two lines hands them straight
+        # keep. The initial newline fold runs before the LLM, so an LLM
+        # asked for two lines hands them straight
         # to injection. That was once the reason to fold here regardless: a
         # newline typed into a chat window is the send key, and a bilingual
         # take posted only its first line. Folding made the second line
@@ -262,9 +285,7 @@ class Pipeline:
                 # rule normalise_boundaries already applies to the raw
                 # transcript, while this line put a space into
                 # 这是第一句。这是第二句。 on the way out of an LLM step.
-                # add_punctuation off: the model wrote whole sentences.
-                joined = post.normalise_boundaries(
-                    final, newlines="space", add_punctuation=False)
+                joined = post.normalise_boundaries(final, newlines="space")
             else:
                 # An explicit joiner is the one that was asked for.
                 joined = re.sub(r"\s*\n+\s*", mode.joiner, final).strip()

@@ -12,12 +12,12 @@ import json
 import sys
 from typing import Any
 
-from .. import config, i18n, ipc, models
+from .. import config, i18n, input_language, ipc, models
 from ..term import BOLD, DIM, GREEN, RED, RESET, YELLOW
 
-_MODE_FIELDS = ("language", "speech_model", "prompt", "inject", "paste_key", "newline_key")
+_MODE_FIELDS = ("language", "script", "prompt", "inject", "paste_key", "newline_key")
 # The rules a mode carries, for `set <mode> rules.<key> <value>`.
-_RULE_FLAGS = ("hallucinations", "fillers", "dictionary", "names", "cjk_spacing")
+_RULE_FLAGS = ("hallucinations", "fillers", "dictionary", "names", "vocabulary", "cjk_spacing")
 _RULE_KEYS = (*_RULE_FLAGS, "punctuation", "joiner")
 
 
@@ -51,6 +51,11 @@ def _mode_wants(cfg: dict[str, Any], mode: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _prompt_edited(text: str) -> bool:
+    """Instructions somebody wrote, as against a shipped prompt or none."""
+    return bool((text or "").strip()) and not config.is_default_step_prompt(text)
+
+
 def _live_model_keys() -> set[str]:
     """What the daemon has resident right now, so it is not double-counted."""
     info = ipc.ping()
@@ -62,7 +67,8 @@ def _live_model_keys() -> set[str]:
     return {k for k in live if k}
 
 
-def _reclaimable_mb(engines: dict[str, Any], wanted_keys: set[str]) -> int:
+def _reclaimable_mb(engines: dict[str, Any], wanted_keys: set[str],
+                    device: str = "") -> int:
     """VRAM held by local LLM servers the target mode does not name.
 
     Switching modes unloads those, so counting them as taken would refuse the
@@ -74,7 +80,8 @@ def _reclaimable_mb(engines: dict[str, Any], wanted_keys: set[str]) -> int:
             if e.get("live") and not e.get("remote") and e.get("pid")]
     if not live:
         return 0
-    by_pid = gpu.usage_by_pid()
+    by_pid = gpu.pid_mb({int(e["pid"]) for e in live},
+                        gpu.vram(device=device).get("per_process", ""))
     return sum(by_pid.get(int(e["pid"]), 0) for e in live
                if str(e.get("model", "")) not in wanted_keys)
 
@@ -87,8 +94,9 @@ def _mode_fit(cfg: dict[str, Any], mode: Any, engines: dict[str, Any] | None = N
         engines = ((ipc.ping() or {}).get("engines") or {})
     wants = _mode_wants(cfg, mode)
     keys = {w["key"] for w in wants}
+    device = gpu.wanted(cfg)
     return gpu.fits_chain(wants, _live_model_keys(),
-                          _reclaimable_mb(engines, keys))
+                          _reclaimable_mb(engines, keys, device), device=device)
 
 
 def cmd_mode(args: argparse.Namespace) -> int:
@@ -165,16 +173,41 @@ def cmd_mode(args: argparse.Namespace) -> int:
             # subprocesses for a list of six.
             live = _live_model_keys()
             engines = ((ipc.ping() or {}).get("engines") or {})
+            device = gpu.wanted(cfg)
             rows = []
             for name in modes_mod.names(cfg):
                 mode = modes_mod.resolve(cfg, None, forced=name)
                 raw = table.get(name, {})
+                language = mode.language or str(cfg["speech"].get("language", ""))
+                speech_model = str(cfg["speech"]["model"])
+                if cfg["speech"].get("backend") == "api":
+                    from ..asr.api_whisper import ApiWhisperBackend
+
+                    speech_model = ApiWhisperBackend(cfg).model_name
                 wants = _mode_wants(cfg, mode)
                 fit = gpu.fits_chain(wants, live,
-                                     _reclaimable_mb(engines, {w["key"] for w in wants}))
+                                     _reclaimable_mb(engines, {w["key"] for w in wants},
+                                                     device),
+                                     device=device)
                 rows.append(mode.as_dict() | {
+                    "language": language,
+                    "input_languages": input_language.options(
+                        speech_model, i18n.ui_lang(cfg), language),
                     "match": list(raw.get("match") or []),
-                    "prompt": str(raw.get("prompt", "") or ""),
+                    # The prompt the decoder is given, which for a mode that
+                    # states none is default's. This reported the mode's own
+                    # entry, so terminal, code and prose showed an empty box
+                    # over a prompt they were sending with every take.
+                    "prompt": mode.prompt,
+                    "prompt_inherited": (name != "default" and "prompt" not in raw
+                                         and mode.prompt != ""),
+                    # Whether each step's instructions are somebody's own. The
+                    # console's "no rewrite" removes a mode's one step, and
+                    # asks first only when that deletes something a person
+                    # wrote: a shipped prompt is what the next step it adds
+                    # will carry anyway.
+                    "steps": [step.as_dict() | {"prompt_edited": _prompt_edited(step.prompt)}
+                              for step in mode.steps],
                     "paste_key": str(raw.get("paste_key", "") or ""),
                     "active": name == active.name,
                     "fits": fit.get("fits", True),
@@ -187,7 +220,9 @@ def cmd_mode(args: argparse.Namespace) -> int:
             print(json.dumps({"active": active.name, "modes": rows,
                               "llm": sorted(cfg.get("llm", {})),
                               "fields": list(_MODE_FIELDS),
-                              "switching": dict(switching)},
+                              "switching": dict(switching), "vocabulary_supported": True,
+                              "script_supported": True,
+                              "post_enabled": cfg.get("post", {}).get("enabled", True)},
                              ensure_ascii=False, indent=2))
             return 0
         by_window = bool(switching.get("by_window"))
@@ -256,7 +291,7 @@ def cmd_mode(args: argparse.Namespace) -> int:
             print(f"{RED}no such mode to copy: {source}{RESET}", file=sys.stderr)
             return 1
         base = copy.deepcopy(table[source]) if source else {
-            "match": [], "language": "", "prompt": "", "inject": "auto",
+            "match": [], "language": "", "script": "", "prompt": "", "inject": "auto",
             "rules": dict(config.DEFAULTS["modes"]["default"]["rules"]), "steps": [],
         }
         base["match"] = [] if not source else list(base.get("match") or [])
@@ -309,38 +344,31 @@ def cmd_mode(args: argparse.Namespace) -> int:
                 rules[key] = "keep" if low == "keep" else value
             table[name]["rules"] = rules
             return save(f"{name}.rules.{key} set")
+        # One voice model for every mode, chosen on the Models tab. A mode's
+        # own only ever swapped weights inside the engine already running.
+        if field == "speech_model":
+            print(f"{RED}the voice model is the same for every mode{RESET}", file=sys.stderr)
+            print(f"{DIM}choose it on the Models tab, or: omavoi model use <model>{RESET}",
+                  file=sys.stderr)
+            return 1
         if field not in _MODE_FIELDS:
             print(f"{RED}unknown field {field!r}; one of {', '.join(_MODE_FIELDS)} "
                   f"or rules.<{'|'.join(_RULE_KEYS)}>{RESET}",
                   file=sys.stderr)
             return 1
-        # Refused where it is written, not warned about on the next load: a
-        # mode whose speech_model does not exist keeps the previous weights and
-        # sounds exactly like a mode that works.
-        if field == "speech_model" and value.strip():
-            spec = models.spec(value.strip())
-            if spec is None or spec.kind != models.SPEECH:
-                known = ", ".join(m.key for m in models.CATALOG if m.kind == models.SPEECH)
-                print(f"{RED}{value} is not a speech model{RESET}", file=sys.stderr)
-                print(f"{DIM}one of: {known}{RESET}", file=sys.stderr)
-                return 1
-            if not models.is_downloaded(value.strip()):
-                print(f"{RED}{value} is not downloaded "
-                      f"({spec.size_mb / 1024:.1f} GB){RESET}", file=sys.stderr)
-                print(f"{DIM}omavoi model pull {value.strip()}{RESET}", file=sys.stderr)
-                return 1
-            # A mode changes the weights, never the engine: the running engine
-            # reads one format, and the swap would be refused at mode-switch
-            # time instead of here, which is the wrong place to find out.
-            running = str(cfg["speech"].get("backend", ""))
-            wants_ggml = running == "local-whispercpp"
-            if (spec.fmt == models.GGML) != wants_ggml:
-                print(f"{RED}{value} is a {spec.fmt} model and the engine in use "
-                      f"({running}) reads {'ggml' if wants_ggml else 'ct2'}{RESET}",
-                      file=sys.stderr)
-                print(f"{DIM}a mode can change the weights, not the engine"
-                      f"{RESET}", file=sys.stderr)
-                return 1
+        if field == "language" and not input_language.valid(value):
+            print(f"{RED}{value!r} is not a supported input language; use a Whisper language code "
+                  f"or auto{RESET}", file=sys.stderr)
+            return 1
+        if field == "script" and not input_language.valid_script(value):
+            print(f"{RED}{value!r} is not a Chinese script; use zh-Hans, zh-Hant, or an empty "
+                  f"value to leave the characters as recognized{RESET}", file=sys.stderr)
+            return 1
+        # zh-Hans was a language until the script got its own field, and a
+        # script or a habit may still say it. It meant both, so it sets both.
+        if field == "language" and value in input_language.SCRIPTS:
+            table[name]["language"], table[name]["script"] = input_language.split(value)
+            return save(f"{name}.language set to zh, {name}.script to {value}")
         table[name][field] = value
         return save(f"{name}.{field} set")
 

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 from typing import Any
 
-from .. import asr, config, i18n, ipc, models
+from .. import asr, config, i18n, ipc, models, paths
 from ..llm.agent_cli import puts_transcript_in_argv as agent_argv_exposed
 from ..term import BOLD, DIM, GREEN, RED, RESET, YELLOW
 
@@ -70,16 +71,36 @@ def _is_remote(backend: str, base_url: str) -> bool:
     return host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
-def _vram_split(engines: dict[str, Any]) -> dict[str, Any]:
+def _cards(device: str, choosing: bool) -> dict[str, Any]:
+    """The card [gpu] names, the ones it could name, and any it cannot see.
+
+    `cards` is empty on a machine with one card: there is nothing to choose.
+    `unseen` are cards in the machine with no Vulkan driver -- present, and
+    absent from the choice, which without a word about why reads as a bug.
+    """
+    from .. import gpu
+
+    listed = gpu.devices() if choosing else []
+    return {
+        "device": device,
+        "found": any(d.name == device for d in listed),
+        "cards": [{"name": d.name, "total_mb": d.total_mb} for d in listed],
+        "unseen": gpu.unseen(listed) if choosing else [],
+    }
+
+
+def _vram_split(engines: dict[str, Any], device: str = "") -> dict[str, Any]:
     """VRAM, with the part our own two model families hold broken out.
 
     One bar for "13.4 of 16.3 GB used" does not say whether the speech model
     or the LLM is the thing filling it, which is the only actionable question
     when a chain stops fitting.
+
+    Of the card [gpu] names, when it names one: that is where they are.
     """
     from .. import gpu
 
-    info = gpu.vram()
+    info = gpu.vram(device=device)
     if not info:
         return info
     speech = engines.get("speech") or {}
@@ -96,7 +117,8 @@ def _vram_split(engines: dict[str, Any]) -> dict[str, Any]:
     out = dict(info)
     out["segments"] = [
         seg | {"label": labels.get(seg["kind"], "")}
-        for seg in gpu.segments(int(info.get("used_mb", 0)), speech_pid, llm_pids)
+        for seg in gpu.segments(int(info.get("used_mb", 0)), speech_pid, llm_pids,
+                                info.get("per_process", ""))
     ]
     return out
 
@@ -111,11 +133,50 @@ def _llm_live(engines: dict[str, Any], name: str) -> dict[str, Any]:
         if entry.get("name") == name:
             return {
                 "live_running": bool(entry.get("live")),
+                # A process of ours holding weights. `live` alone cannot say
+                # that: a coding agent is live whenever its command exists,
+                # though nothing runs until a take starts one, so the console
+                # showed it "running" beside the local model that really was.
+                "live_resident": bool(entry.get("live")) and int(entry.get("pid") or 0) > 0,
                 "live_url": str(entry.get("url", "")),
                 "live_problem": str(entry.get("problem", "")),
                 "live_engine": str(entry.get("engine", "")),
             }
-    return {"live_running": False, "live_url": "", "live_problem": "", "live_engine": ""}
+    return {"live_running": False, "live_resident": False, "live_url": "",
+            "live_problem": "", "live_engine": ""}
+
+
+def _recent_step_seconds(lines: int = 500, per_entry: int = 20) -> dict[str, tuple[float, int]]:
+    """How long each LLM entry's steps have taken here lately: (median, count).
+
+    The one thing a route's card could not say, and the one that decides
+    whether it belongs on every take: on one machine the local model's steps
+    had a median of 1.8 s and the coding agent's 8 to 11, because every agent
+    step starts the agent afresh. history.keep holds the file to 500 takes,
+    and all of them parse in about 4 ms; a route used last week still has a
+    speed to show.
+    """
+    try:
+        with paths.history_file().open(encoding="utf-8") as fh:
+            tail = fh.readlines()[-lines:]
+    except OSError:
+        return {}
+    seen: dict[str, list[float]] = {}
+    for line in reversed(tail):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        for step in (entry.get("steps") or []) if isinstance(entry, dict) else []:
+            name = str(step.get("llm") or "")
+            secs = step.get("seconds")
+            if (not name or step.get("error") or isinstance(secs, bool)
+                    or not isinstance(secs, (int, float)) or secs <= 0):
+                continue
+            bucket = seen.setdefault(name, [])
+            if len(bucket) < per_entry:
+                bucket.append(float(secs))
+    return {name: (round(statistics.median(v), 1), len(v)) for name, v in seen.items()}
 
 
 def cmd_model(args: argparse.Namespace) -> int:
@@ -124,6 +185,15 @@ def cmd_model(args: argparse.Namespace) -> int:
         active = cfg["speech"]["model"]
         if args.json:
             from .. import gpu
+
+            # Which card the models are on, and which others they could be.
+            # Listing the cards starts llama-server, so it is asked for here
+            # and read at the end, overlapping everything between -- and only
+            # where there is a choice to show or one already made.
+            device = gpu.wanted(cfg)
+            choosing = bool(device) or gpu.several_cards()
+            if choosing:
+                gpu.prefetch()
 
             # The console renders these notes verbatim, so they are translated
             # here rather than there: the text lives beside the catalogue.
@@ -166,7 +236,7 @@ def cmd_model(args: argparse.Namespace) -> int:
                 # Asking only about LLMs meant a speech model that will not
                 # load reported fits:true — and the speech table had no
                 # warning to show because the data was never there.
-                fit = gpu.fits(spec.size_mb)
+                fit = gpu.fits(spec.size_mb, device=device)
                 rows.append({
                     "fits": fit.get("fits", True),
                     "needed_mb": fit.get("needed_mb", 0),
@@ -198,6 +268,7 @@ def cmd_model(args: argparse.Namespace) -> int:
                 for step in mode.get("steps") or []:
                     used_by.setdefault(str(step.get("llm", "")), []).append(mode_name)
 
+            recent = _recent_step_seconds()
             llms = []
             for name, entry in sorted(cfg.get("llm", {}).items()):
                 backend = str(entry.get("backend", "openai"))
@@ -234,6 +305,8 @@ def cmd_model(args: argparse.Namespace) -> int:
                     # which one was in use.
                     "key_source": secrets.source_of(key_env, str(entry.get("key_name", "") or name)),
                     "used_by": sorted(used_by.get(name, [])),
+                    "recent_seconds": recent.get(name, (None, 0))[0],
+                    "recent_steps": recent.get(name, (None, 0))[1],
                     **_llm_live(engines, name),
                 })
 
@@ -277,19 +350,30 @@ def cmd_model(args: argparse.Namespace) -> int:
                               "root": str(models.model_root()),
                               "models": rows,
                               "llm": llms,
+                              # Which mode the next take uses, so a route can
+                              # say it is the one that runs. Several are in use
+                              # at once by design, one per mode's step, and
+                              # without this the console could only say which
+                              # modes use each — not which of them is speaking.
+                              # Empty while the mode follows the focused window.
+                              "current_mode": ("" if cfg.get("switching", {}).get("by_window")
+                                               else str(cfg.get("switching", {}).get("mode", "default"))),
+                              "following_window": bool(cfg.get("switching", {}).get("by_window")),
                               "engines": engines or None,
                               "daemon": bool(live),
-                              "vram": _vram_split(engines)}, ensure_ascii=False, indent=2))
+                              "vram": _vram_split(engines, device),
+                              "gpu": _cards(device, choosing)}, ensure_ascii=False, indent=2))
             return 0
         text_lang = i18n.ui_lang(cfg)
         print(f"{BOLD}  {'model':<24}{'size':>7}  {'state':<10}notes{RESET}")
         groups = [
-            (models.GGML, models.SPEECH, "speech · local-whispercpp (Vulkan)"),
+            ("local-llama-asr", models.SPEECH, "speech · local-llama-asr, llama.cpp (Vulkan)"),
+            ("local-whispercpp", models.SPEECH, "speech · local-whispercpp (Vulkan)"),
             ("", models.LLM, "llm · llama-local, started by the daemon"),
         ]
-        for fmt, kind, engine in groups:
+        for backend, kind, engine in groups:
             entries = [s for s in models.CATALOG
-                       if s.kind == kind and (not fmt or s.fmt == fmt)]
+                       if s.kind == kind and (not backend or s.backend == backend)]
             if not entries:
                 continue
             print(f"\n{DIM}{engine}{RESET}")
@@ -362,7 +446,7 @@ def cmd_model(args: argparse.Namespace) -> int:
         config.set_path("speech.backend", spec.backend)
         config.set_path("speech.model", spec.key if spec.fmt == models.GGML else spec.id)
         print(f"{GREEN}ok{RESET} using {key} via {spec.backend} "
-              f"{DIM}(restart the daemon to apply){RESET}")
+              f"{DIM}(a running daemon switches to it within a few seconds){RESET}")
         return 0
     return 1
 
@@ -554,3 +638,38 @@ def _why_not_that_provider(key: str, value: str) -> str:
     return (f"{value} is not a known provider. "
             f"One of: {', '.join(sorted(PROVIDERS))} "
             f"— or leave it and set speech.api.base_url yourself")
+
+
+def cmd_gpu(args: argparse.Namespace) -> int:
+    """The cards the local models can run on, and which one they are on.
+
+    Names as llama.cpp lists them, which is the spelling `[gpu] device`
+    takes. With one card there is nothing to choose and this says so.
+    """
+    from .. import gpu
+
+    cfg = config.load()
+    device = gpu.wanted(cfg)
+    cards = _cards(device, True)
+    if args.json:
+        print(json.dumps(cards, ensure_ascii=False, indent=2))
+        return 0
+    if not cards["cards"]:
+        print(f"{YELLOW}no cards listed{RESET}: llama-server is not installed, "
+              f"or ggml found no GPU. On Arch/Omarchy: "
+              f"sudo pacman -S --needed llama-cpp ggml-vulkan")
+    for card in cards["cards"]:
+        mark = f"{GREEN}*{RESET}" if card["name"] == device else " "
+        print(f"{mark} {card['name']}  {DIM}{card['total_mb'] / 1024:.1f} GB{RESET}")
+    for card in cards["unseen"]:
+        print(f"{DIM}  {card['name']}: no Vulkan driver, so the models cannot run on "
+              f"it. sudo pacman -S {card['package']}{RESET}")
+    if not device:
+        print(f"{DIM}[gpu] device is empty: each engine picks its own card.{RESET}")
+    elif not cards["found"]:
+        print(f"{YELLOW}[gpu] device is {device!r}, which is not here; "
+              f"each engine picks its own card until it is.{RESET}")
+    if len(cards["cards"]) > 1 or device:
+        print(f"{DIM}choose with: omavoi config set gpu.device \"<name>\" "
+              f"(\"\" for each engine's own){RESET}")
+    return 0

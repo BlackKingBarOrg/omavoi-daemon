@@ -8,7 +8,7 @@ import sys
 
 from . import __version__, term
 from .commands._support import setup_logging
-from .commands.catalogue import cmd_llm, cmd_model, cmd_speech
+from .commands.catalogue import cmd_gpu, cmd_llm, cmd_model, cmd_speech
 from .commands.health import (
     cmd_doctor,
     cmd_history,
@@ -61,7 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
 
-    p = sub.add_parser("history", help="recent takes")
+    p = sub.add_parser("history", help="recent takes, and deleting them")
+    # Optional, so `omavoi history -n 40 --json` -- what the console runs on
+    # every refresh -- still means the listing it has always meant.
+    p.add_argument("action", nargs="?", default="list", choices=["list", "rm", "clear"])
+    p.add_argument("ids", nargs="*", help="for rm: the id each take is listed with")
     p.add_argument("-n", "--number", type=int, default=10)
     p.add_argument("-v", "--verbose", action="store_true",
                    help="include per-segment confidences and post-processing")
@@ -84,6 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="switch even to a backend that is not installed here")
     p.set_defaults(func=cmd_model)
+
+    p = sub.add_parser("gpu", help="the cards the local models can run on")
+    p.add_argument("action", choices=["list"])
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_gpu)
 
     p = sub.add_parser(
         "hotkey",
@@ -121,12 +130,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_config)
 
+    from .commands.vocabulary import cmd_vocabulary
+
+    p = sub.add_parser("vocabulary", help="manage My dictionary")
+    p.add_argument("action", choices=["list", "save", "remove", "restore", "preview", "mode", "reload", "rollback"])
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--json-input", action="store_true")
+    p.set_defaults(func=cmd_vocabulary)
+
+    from .commands.vocabulary import cmd_word
+
+    p = sub.add_parser("word", help="add or remove a dictionary word: omavoi word add Hyprland hyperland")
+    p.add_argument("action", choices=["add", "rm", "list"])
+    p.add_argument("words", nargs="*", help="add: the word, then spellings it is misheard as; rm: the words")
+    p.add_argument("--mode", action="append", default=[], metavar="MODE",
+                   help="only in this mode (repeatable); default every mode")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_word)
+
     p = sub.add_parser("dict", help="term dictionary: pin words the model keeps mishearing")
     p.add_argument("action", choices=["list", "add", "rm"])
     p.add_argument("heard", nargs="?", default="", help="what the model produced")
     p.add_argument("meant", nargs="?", default="", help="what you actually said")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_dict)
+
+    from .mcp_server import cmd_mcp
+
+    p = sub.add_parser("mcp", help="serve My dictionary to an agent over MCP (stdio)")
+    p.set_defaults(func=cmd_mcp)
 
     p = sub.add_parser("reload", help="make the daemon re-read the config")
     p.set_defaults(func=cmd_reload)

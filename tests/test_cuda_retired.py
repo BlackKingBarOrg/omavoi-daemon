@@ -20,7 +20,8 @@ from omavoi import asr, config, i18n, models
 
 def test_the_engine_is_not_offered_any_more():
     assert "local-whisper" not in asr.BACKENDS
-    assert set(asr.BACKENDS) == {"local-whispercpp", "api"}
+    # Qwen3-ASR's engine came after it, and is not it.
+    assert set(asr.BACKENDS) == {"local-whispercpp", "local-llama-asr", "api"}
     # The names that meant that engine specifically resolve to nothing.
     assert asr.canonical("ct2") is None
     assert asr.canonical("faster-whisper") is None
@@ -63,7 +64,9 @@ def test_the_engines_settings_block_is_dropped(home):
     ("medium", "ggml:medium"),
     ("large-v3", "ggml:large-v3"),
     ("large-v3-turbo", "ggml:large-v3-turbo"),
-    # large-v2 has no ggml build, so it falls through to the shipped default.
+    # large-v2 has no ggml build. Its nearest is turbo, on the whisper.cpp
+    # engine this moves the config to, and not the shipped default, which is
+    # Qwen3-ASR on llama.cpp.
     ("large-v2", "ggml:large-v3-turbo"),
     # These two have no equivalent, and falling through to the 3 GB default
     # would hand someone who chose 75 MB a download they did not ask for.
@@ -110,7 +113,7 @@ def test_no_translation_describes_a_model_that_is_gone():
     """The eight ct2 notes were translated into seven languages each."""
     live = ({entry.note for entry in models.CATALOG}
             | {entry.languages for entry in models.CATALOG}
-            | {config.DEFAULT_STEP_PROMPT})
+            | {config.DEFAULT_STEP_PROMPT, i18n.TRANSCRIPT_NOTE})
     orphans = [key for key in i18n._TABLE if key not in live]
     assert not orphans, orphans
 
@@ -128,6 +131,7 @@ def test_every_note_has_a_translation():
                if entry.note and entry.note not in i18n._TABLE]
     assert not missing, f"no translation for the notes of: {missing}"
     assert config.DEFAULT_STEP_PROMPT in i18n._TABLE
+    assert i18n.TRANSCRIPT_NOTE in i18n._TABLE
 
 
 def test_every_translation_covers_every_language():

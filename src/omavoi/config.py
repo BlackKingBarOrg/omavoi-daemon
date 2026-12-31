@@ -13,6 +13,7 @@ The shape mirrors what the UI presents, deliberately:
 from __future__ import annotations
 
 import copy
+import fcntl
 import logging
 import os
 import re
@@ -24,6 +25,14 @@ from typing import Any
 from . import i18n, paths
 
 log = logging.getLogger(__name__)
+
+# A small starting vocabulary, shared by recognition hints and spelling
+# corrections. Sound-alike matching remains opt-in for every word.
+OMARCHY_WORDS = (
+    "Omarchy", "Omavoi", "Hyprland", "Quickshell", "Wayland", "Arch Linux",
+    "Neovim", "PipeWire", "WirePlumber", "XWayland", "Ghostty", "Alacritty",
+    "Chromium", "Obsidian", "Fastfetch",
+)
 
 # Rules every mode starts from; a mode overrides only what it cares about.
 _RULE_DEFAULTS: dict[str, Any] = {
@@ -63,9 +72,20 @@ def is_default_step_prompt(text: str) -> bool:
     changes: one nobody has touched follows the language, one somebody has
     edited is theirs and is never rewritten.
     """
+    return default_step_prompt_language(text) is not None
+
+
+def default_step_prompt_language(text: str) -> str | None:
+    """Which language's shipped prompt this is, or None for one somebody wrote.
+
+    The local backend needs the answer and not just the yes: the note it adds
+    to a shipped prompt is in that prompt's language.
+    """
     stripped = (text or "").strip()
-    return any(stripped == default_step_prompt(lang).strip()
-               for lang in ("", *i18n.LANGUAGES))
+    for lang in i18n.LANGUAGES:
+        if stripped == default_step_prompt(lang).strip():
+            return lang
+    return None
 
 DEFAULTS: dict[str, Any] = {
     "audio": {
@@ -95,9 +115,25 @@ DEFAULTS: dict[str, Any] = {
         # so it is gone rather than sitting in the file looking available.
         "force_mode": "",
     },
+    # Which card the local models run on, for a machine with more than one.
+    # Every local engine -- the voice model and each AI rewrite's -- is
+    # started there. Named as `omavoi gpu list` names it, the way llama.cpp
+    # lists it, never by number: the Vulkan order is not fixed, and installing
+    # a second card's driver can move the first. Empty leaves it to each
+    # engine, and with two cards that is not one card: whisper.cpp takes the
+    # first, llama.cpp splits a model across all of them.
+    "gpu": {
+        "device": "",
+    },
     "speech": {
         # Exactly one speech engine is active at a time.
-        # local-whispercpp | api
+        # local-llama-asr | local-whispercpp | api
+        #
+        # Qwen3-ASR on llama.cpp by default: on Vulkan, like whisper.cpp, and
+        # out of llama-cpp, which the first-run screen installs for the local
+        # LLM anyway. models.py has the measurement and the published figures
+        # behind the choice. whisper.cpp stays for the 69 languages Qwen3-ASR
+        # does not have, and for a machine without llama.cpp.
         #
         # whisper.cpp on Vulkan runs on NVIDIA, AMD and Intel alike, and on
         # CPU where there is no GPU, out of ~8 MB of packages. There used to
@@ -108,11 +144,11 @@ DEFAULTS: dict[str, Any] = {
         # second engine, a second model format, a second set of runtime
         # library problems and a 2.2 GB install, for nothing anyone could
         # feel.
-        "backend": "local-whispercpp",
-        # large-v3-turbo: half the download of large-v3 and faster, for one
-        # measured cost that models.py spells out — its no_speech_prob is
-        # always 0, so the silence check never fires.
-        "model": "ggml:large-v3-turbo",
+        "backend": "local-llama-asr",
+        # Every config written since the first-run screen ran `model use`
+        # names its model, so this reaches new installs and a hand-written
+        # config that leaves it out — not anyone who has chosen.
+        "model": "ggml:qwen3-asr-1.7b",
         "language": "",
         "local_whispercpp": {
             "binary": "",
@@ -121,6 +157,17 @@ DEFAULTS: dict[str, Any] = {
             "gpu": True,
             "ggml_backend_path": "",
             "beam_size": 5,
+            "startup_timeout": 120.0,
+        },
+        # Qwen3-ASR's own llama-server, started with the daemon like
+        # whisper-server: the speech model stays resident either way.
+        "local_llama_asr": {
+            "binary": "",
+            "port": 0,
+            "n_gpu_layers": 99,
+            # Room for audio.max_seconds of speech: the audio's tokens are
+            # context before the first word of the transcript is.
+            "ctx_size": 8192,
             "startup_timeout": 120.0,
         },
         "api": {
@@ -205,7 +252,11 @@ DEFAULTS: dict[str, Any] = {
         # The fallback. Every other mode inherits anything it omits.
         "default": {
             "match": [],
+            # What the recognizer listens for: "" or auto detects each take.
             "language": "",
+            # Which Chinese characters come out, whatever it listened for:
+            # zh-Hans, zh-Hant, or "" to leave them as recognized.
+            "script": "",
             "prompt": "",
             "inject": "auto",
             "rules": dict(_RULE_DEFAULTS),
@@ -243,10 +294,9 @@ DEFAULTS: dict[str, Any] = {
         # heard -> meant. Unlike a decoder prompt this is a guarantee, not a
         # hint. Case-insensitive; the longest key is tried first.
         "rules": {
+            **{name.lower(): name for name in OMARCHY_WORDS},
             "hyperland": "Hyprland",
             "hyper land": "Hyprland",
-            "wayland": "Wayland",
-            "omarchy": "Omarchy",
             "github": "GitHub",
             "gitlab": "GitLab",
             "javascript": "JavaScript",
@@ -254,10 +304,10 @@ DEFAULTS: dict[str, Any] = {
             "kubernetes": "Kubernetes",
             "postgres": "Postgres",
         },
-        # Proper nouns, written only in their correct form. You cannot know
-        # how a model will mangle a name, and for CJK the manglings are an
-        # open set of homophones, so these are matched by sound instead.
-        "names": [],
+        # Give the recognizer the preferred spellings as hints, without
+        # guessing phonetic aliases or rewriting similar-sounding words.
+        "names": [{"name": name, "seed": True, "enabled": False}
+                  for name in OMARCHY_WORDS],
         "names_settings": {
             # Seed the most-used names into the decoder prompt, which is what
             # makes the model produce them rather than fixing them after.
@@ -272,19 +322,15 @@ DEFAULTS: dict[str, Any] = {
     },
     "post": {
         "enabled": True,
-        # Reject the whole transcript when the model itself says it heard
-        # nothing. Its own verdict beats any string matching.
-        # Whisper segments text the way subtitles are cut, one line each. Left
-        # alone, a sentence arrives as several lines — and in a chat window a
-        # newline can send the message. So boundaries become punctuation.
+        # Fold actual line breaks when requested. ASR segment boundaries are
+        # joined by the backend with their original spacing, not punctuation.
         "newlines": "space",              # space | keep
-        "add_missing_punctuation": True,
+        # Filter one segment at a time, and only with a measured no-speech
+        # probability plus low decoding confidence. Missing measurements
+        # never authorize deletion; one silent segment cannot drop a take.
         "no_speech_threshold": 0.8,
-        # A quiet take *and* a raised no_speech is silence almost every time,
-        # while either signal alone is too weak to reject on: a strict
-        # threshold lets "Thank you." through, and a loose one eats real
-        # softly-spoken words. So this lower bound applies only below
-        # audio.warn_rms_dbfs.
+        # This lower probability bound applies below audio.warn_rms_dbfs;
+        # low decoding confidence is still required on the affected segment.
         "quiet_no_speech_threshold": 0.5,
         # Fillers, split by how the text is written rather than by language:
         # a space-separated script can be matched on a word boundary, and one
@@ -313,18 +359,9 @@ DEFAULTS: dict[str, Any] = {
         # be worse than leaving it off.
         "fillers_th": [],
         "fillers_vi": [],
-        # What whisper writes when it hears nothing: the subtitle credits and
-        # sign-offs its training data is full of. Matched per sentence and
-        # whole, after folding away punctuation, spacing and case — so a
-        # 谢谢观看 said inside a longer sentence survives and a bare one goes.
-        #
-        # This covers the languages the console offers, which it did not:
-        # seven English entries, five Chinese, one Japanese and one Russian,
-        # for an interface that speaks eight. The cost of a wrong entry here
-        # is only that it never fires — a subtitle credit is not a sentence
-        # anyone dictates — which is the opposite of the filler lists above,
-        # where a wrong entry deletes a real word. So imperfect recall of an
-        # exact credit string is worth having; a guessed filler is not.
+        # Common inventions on silence, used to describe segments rejected
+        # with acoustic/decoding evidence. Any of these can also be genuine
+        # dictation, so a matching phrase alone must never delete text.
         "hallucinations": [
             # en
             "Thanks for watching!",
@@ -413,6 +450,18 @@ DEFAULTS: dict[str, Any] = {
             "wechat", "weixin", "feishu", "lark", "qq", "dingtalk",
             "slack", "discord", "telegram", "element", "signal",
         ],
+        # Terminal emulators, where CTRL+V is not paste: the terminal hands
+        # the program a bare ^V and the program has to read the clipboard
+        # itself. Claude Code does; OpenCode's TUI came up empty. The
+        # terminal's own paste is CTRL+SHIFT+V, which arrives as a bracketed
+        # paste every TUI and shell accepts -- so a terminal gets that
+        # whatever paste_key says, and a mode's own paste_key still wins.
+        # Matched against the window class like chat_classes.
+        "terminal_classes": [
+            "alacritty", "foot", "kitty", "ghostty", "wezterm", "konsole",
+            "gnome-terminal", "ptyxis", "terminator", "tilix",
+            "xfce4-terminal",
+        ],
         # How the paste keystroke is delivered:
         #   shortcut  the compositor synthesises it (hyprctl send_shortcut)
         #   wtype     the virtual keyboard sends it — wrong keys on X11
@@ -470,16 +519,41 @@ def defaults() -> dict[str, Any]:
     return copy.deepcopy(DEFAULTS)
 
 
+class LoadedConfig(dict):
+    """A config snapshot remembers the bytes it is allowed to replace."""
+
+    def __init__(self, values: dict, path: Path, source: bytes | None):
+        super().__init__(values)
+        self.source_path = path
+        self.source_bytes = source
+
+
 def load(path: Path | None = None) -> dict[str, Any]:
     path = path or paths.config_file()
     if not path.exists():
-        return defaults()
+        return LoadedConfig(defaults(), path, None)
+    source = path.read_bytes()
     try:
-        with path.open("rb") as fh:
-            user = tomllib.load(fh)
+        user = tomllib.loads(source.decode("utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise SystemExit(f"Bad TOML in {path}:\n  {exc}") from exc
-    merged = _deep_merge(defaults(), user)
+    merged = LoadedConfig(_deep_merge(defaults(), user), path, source)
+    if user.get("dictionary", {}).get("schema_version") == 2:
+        # Versioned entries replace the old defaults, including deleted words.
+        merged["dictionary"] = copy.deepcopy(user["dictionary"])
+        from .vocabulary import InvalidWord
+        from .vocabulary import validate as validate_words
+        try:
+            validate_words(merged["dictionary"]["entries"])
+        except (InvalidWord, KeyError, TypeError) as exc:
+            raise SystemExit(f"Invalid dictionary in {path}: {exc}") from exc
+    elif "dictionary" in user:
+        # Starter words belong to a new dictionary. A saved personal list,
+        # including an empty one, must not acquire new words on upgrade.
+        merged["dictionary"] = _deep_merge({
+            "rules": {}, "names": [],
+            "names_settings": copy.deepcopy(DEFAULTS["dictionary"]["names_settings"]),
+        }, user["dictionary"])
     # A user-defined mode should not have to restate every rule.
     for name, mode in merged.get("modes", {}).items():
         if isinstance(mode, dict):
@@ -487,7 +561,8 @@ def load(path: Path | None = None) -> dict[str, Any]:
     # Entries from before there were three of them. Reported, not silent: a
     # fold rewrites the steps that named them.
     folded = (migrate(merged) + retire_cuda_engine(merged)
-              + normalise_hotkey(merged) + follow_ui_language(merged))
+              + normalise_hotkey(merged) + follow_ui_language(merged)
+              + split_chinese_script(merged) + retire_mode_speech_model(merged))
     for note in folded:
         log.info("config: %s", note)
     if folded and path.exists():
@@ -495,19 +570,11 @@ def load(path: Path | None = None) -> dict[str, Any]:
         # keeps disagreeing with what is running.
         try:
             write(merged, path)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log.warning("could not write the folded config back: %s", exc)
     for problem in validate(merged):
         log.warning("config: %s", problem)
     return merged
-
-
-def _speech_spec(key: str) -> Any:
-    """The catalogue entry for a speech model key, or None."""
-    from . import models
-
-    spec = models.spec(key)
-    return spec if spec is not None and spec.kind == models.SPEECH else None
 
 
 # The three configurations an LLM step can name. Anything else in [llm.*] is
@@ -563,7 +630,11 @@ def retire_cuda_engine(cfg: dict[str, Any]) -> list[str]:
         # Six of the eight ct2 names exist verbatim in the ggml catalogue.
         # These two do not, and falling through to the shipped default would
         # hand someone who had deliberately chosen 75 MB a 3 GB download.
-        nearest = {"tiny": "base", "distil-large-v3": "large-v3-turbo"}
+        # large-v2 used to reach turbo by falling through to the shipped
+        # default. The default is Qwen3-ASR now, on another engine than the
+        # whisper.cpp this moves the config to, so it is named outright.
+        nearest = {"tiny": "base", "distil-large-v3": "large-v3-turbo",
+                   "large-v2": "large-v3-turbo"}
         moved = f"{models.GGML}:{nearest.get(want, want)}"
         if models.spec(moved) is not None:
             speech["model"] = moved
@@ -641,6 +712,55 @@ def follow_ui_language(cfg: dict[str, Any]) -> list[str]:
     return notes
 
 
+def split_chinese_script(cfg: dict[str, Any]) -> list[str]:
+    """Write a mode's zh-Hans or zh-Hant language as the two settings it was.
+
+    Simplified and Traditional were entries in the language list, so each
+    meant "listen for Chinese" and "write these characters" at once. The
+    script is its own setting now, and the picker no longer lists them: left
+    in the file, the mode would show a language the menu cannot display, and
+    a script chosen beside it could be overruled by a language nobody chose
+    again. Nothing about what a take does changes — Chinese, converted.
+
+    A non-empty script the mode already states is its own and stays.
+    """
+    from .input_language import SCRIPTS
+
+    notes: list[str] = []
+    for name, mode in (cfg.get("modes") or {}).items():
+        if not isinstance(mode, dict):
+            continue
+        old = str(mode.get("language", "") or "")
+        if old not in SCRIPTS:
+            continue
+        mode["language"] = "zh"
+        # Not setdefault: every loaded default mode has a script, the empty
+        # one DEFAULTS merges in, and that must not outrank the user's zh-Hans.
+        if not mode.get("script"):
+            mode["script"] = old
+        notes.append(f"modes.{name}.language {old!r} written as language 'zh' "
+                     f"and script {mode['script']!r}")
+    return notes
+
+
+def retire_mode_speech_model(cfg: dict[str, Any]) -> list[str]:
+    """Take out a mode's own voice model: one serves every mode now.
+
+    It only ever swapped weights inside the engine already running, so a mode
+    asking for Turbo while Qwen3-ASR ran logged an error and went on with
+    Qwen, and inside one engine every switch of mode cost a reload of three
+    or four seconds. The voice model is speech.model, chosen on the Models
+    tab; what a mode says to it is its recognition hint.
+    """
+    notes: list[str] = []
+    for name, mode in (cfg.get("modes") or {}).items():
+        if isinstance(mode, dict) and "speech_model" in mode:
+            old = str(mode.pop("speech_model") or "")
+            notes.append(f"modes.{name}.speech_model {old!r} removed: every mode uses speech.model"
+                         if old else f"modes.{name}.speech_model removed")
+    return notes
+
+
 def migrate(cfg: dict[str, Any]) -> list[str]:
     """Fold stray [llm.*] entries into the three, in place.
 
@@ -697,6 +817,10 @@ def validate(cfg: dict[str, Any]) -> list[str]:
 
     problems: list[str] = []
 
+    if "add_missing_punctuation" in cfg.get("post", {}):
+        problems.append("post.add_missing_punctuation is retired and ignored: "
+                        "line breaks do not imply spoken punctuation")
+
     if asr.canonical(cfg["speech"]["backend"]) is None:
         problems.append(f"speech.backend={cfg['speech']['backend']!r} is not a known engine")
     if cfg["hotkey"]["mode"] not in ("push_to_talk", "toggle"):
@@ -731,14 +855,12 @@ def validate(cfg: dict[str, Any]) -> list[str]:
         problems.append("audio.preroll_seconds cannot be negative")
 
     modes = cfg.get("modes", {})
+    from .input_language import valid_script
+
     for name, mode in modes.items():
-        want = str((mode or {}).get("speech_model", "") or "")
-        if not want:
-            continue
-        if _speech_spec(want) is None:
-            problems.append(
-                f"modes.{name}.speech_model={want!r} is not a speech model in the catalogue"
-            )
+        script = str((mode or {}).get("script", "") or "")
+        if not valid_script(script):
+            problems.append(f"modes.{name}.script={script!r} must be zh-Hans, zh-Hant or empty")
     if "default" not in modes:
         problems.append("no [modes.default]; there must be a fallback mode")
     for name, mode in modes.items():
@@ -855,19 +977,23 @@ def dumps(cfg: dict[str, Any]) -> str:
 def write(cfg: dict[str, Any], path: Path | None = None) -> Path:
     path = path or paths.config_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # The pid is in the name because the console starts seven `omavoi`
-    # processes at once and any of them can rewrite the config — a fold, or a
-    # prompt following the interface language. They all compute the same
-    # bytes, so sharing one temp file has never actually corrupted anything,
-    # but one writer truncating another's half-written temp and then renaming
-    # it is not a thing to leave standing on the strength of that.
-    tmp = path.with_suffix(f".toml.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(dumps(cfg), encoding="utf-8")
-        tmp.replace(path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    # All CLI writers share this lock. A word editor and a mode editor must
+    # not replace one another's changes from an older full-config snapshot.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = path.read_bytes() if path.exists() else None
+        if isinstance(cfg, LoadedConfig) and cfg.source_path == path and cfg.source_bytes != current:
+            raise ValueError("Configuration changed elsewhere; reload it before saving")
+        tmp = path.with_suffix(f".toml.{os.getpid()}.tmp")
+        try:
+            encoded = dumps(cfg)
+            tmp.write_text(encoded, encoding="utf-8")
+            tmp.replace(path)
+            if isinstance(cfg, LoadedConfig) and cfg.source_path == path:
+                cfg.source_bytes = encoded.encode("utf-8")
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return path
 
 

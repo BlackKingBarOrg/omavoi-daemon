@@ -70,6 +70,12 @@ def cmd_reload(args: argparse.Namespace) -> int:
         print(f"{RED}{reply.get('error')}{RESET}", file=sys.stderr)
         return 1
     print(f"{GREEN}config reloaded{RESET}")
+    # 2, not 1: the console reads 1 as "the daemon is not running" and says
+    # to start it, which is not what happened here.
+    if reply.get("speech_error"):
+        print(f"{YELLOW}the voice model did not switch, and the previous one is still in use: "
+              f"{reply['speech_error']}{RESET}", file=sys.stderr)
+        return 2
     if reply.get("model_restart_required"):
         print(f"{YELLOW}model settings changed; restart the daemon{RESET}")
     return 0
@@ -86,14 +92,21 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
 
     backend = asr.build(cfg)
     backend.load()
+    pipeline = None
     try:
         capture = Capture(samples, rate, 0.0, 0.0, False)
-        entry = Pipeline(cfg, backend).process(
-            capture, inject=args.inject, forced_mode=args.mode)
+        pipeline = Pipeline(cfg, backend)
+        entry = pipeline.process(capture, inject=args.inject, forced_mode=args.mode)
     finally:
         close = getattr(backend, "close", None)
         if callable(close):
             close()
+        # A mode with a local LLM step started a llama-server of its own.
+        # Left running, it outlived the command — still holding its six
+        # gigabytes of weights an hour later, parented to init — because only
+        # the speech engine was ever closed here.
+        if pipeline is not None:
+            pipeline.llms.close()
 
     if args.json:
         print(json.dumps(entry, ensure_ascii=False, indent=2))

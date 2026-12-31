@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     import numpy as np
 
 
-from .. import models, notify, secrets
+from .. import gpu, models, notify, secrets
 from ..childlog import ChildLog
 from ..models import GGML
 from .api_whisper import encode_wav
@@ -92,6 +92,7 @@ class WhisperCppBackend:
         self.port: int = int(opts.get("port", 0))
         self.threads: int = int(opts.get("threads", 0))
         self.use_gpu: bool = bool(opts.get("gpu", True))
+        self.device: str = gpu.wanted(cfg)
         # ggml picks its backend plugin from here; leave empty for the default.
         self.backend_path: str = opts.get("ggml_backend_path", "")
         self.startup_timeout: float = float(opts.get("startup_timeout", 120.0))
@@ -134,6 +135,13 @@ class WhisperCppBackend:
             argv += ["--threads", str(self.threads)]
         if not self.use_gpu:
             argv.append("--no-gpu")
+        else:
+            # By its place among the cards, which is how whisper-server takes
+            # one; resolved now, because the place can change and the name
+            # cannot.
+            card = gpu.placement(self.device)
+            if card is not None:
+                argv += ["--device", str(card.index)]
 
         env = dict(os.environ)
         if self.backend_path:
@@ -180,16 +188,21 @@ class WhisperCppBackend:
         key = str(model_key or "").strip()
         if not key or key == self.model_key:
             return
+        # Before anything is closed. Qwen3-ASR's weights are ggml too, and
+        # handed to whisper-server they fail to load after the old server
+        # has already been stopped — and the daemon calls this on every
+        # config reload, so choosing that model in the console would leave
+        # nothing listening until a restart.
+        spec = models.spec(key)
+        if spec is not None and (spec.fmt != GGML or spec.backend != self.name):
+            raise NotReady(
+                f"{key} runs on {spec.backend}, not whisper.cpp; "
+                f"a mode cannot change the engine, only the weights"
+            )
         path = models.local_path(key)
         if path is None:
             raise NotReady(
                 f"{key} is not downloaded. Run: omavoi model pull {key}"
-            )
-        spec = models.spec(key)
-        if spec is not None and spec.fmt != GGML:
-            raise NotReady(
-                f"{key} is a {spec.fmt} model and this engine runs {GGML}; "
-                f"a mode cannot change the engine, only the weights"
             )
         log.info("switching speech model: %s -> %s", self.model_key, key)
         self.close()
@@ -331,14 +344,21 @@ class WhisperCppBackend:
                 start=_seconds(seg, "start", "t0"),
                 end=_seconds(seg, "end", "t1"),
                 text=str(seg.get("text", "")),
-                avg_logprob=float(seg.get("avg_logprob", 0.0) or 0.0),
-                no_speech_prob=float(seg.get("no_speech_prob", 0.0) or 0.0),
+                avg_logprob=(float(seg["avg_logprob"])
+                             if seg.get("avg_logprob") is not None else None),
+                no_speech_prob=(float(seg["no_speech_prob"])
+                                if seg.get("no_speech_prob") is not None else None),
                 compression_ratio=float(seg.get("compression_ratio", 0.0) or 0.0),
                 temperature=float(seg.get("temperature", 0.0) or 0.0),
             )
             for seg in payload.get("segments", []) or []
         ]
-        text = "\n".join(s.text.strip() for s in segments if s.text.strip())
+        # Segment boundaries can split a word ("mac" / "OS", "中" / "文").
+        # Keep the decoder's own spaces: a new word has a space in its text,
+        # while a continuation does not. Stripping every segment loses that
+        # distinction. The top-level text is no substitute: whisper-server
+        # also inserts a subtitle newline after every segment there.
+        text = "".join(s.text for s in segments).strip()
         if not text:
             text = str(payload.get("text", "")).strip()
         return Transcript(
